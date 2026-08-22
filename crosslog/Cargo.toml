@@ -1,7 +1,7 @@
 [package]
 name = "crosslog"
 version = "0.1.0"
-authors = ["Deathaclops <deathaclops@gmail.com>"]
+authors = ["VexVictrix <vexvictrix@gmail.com>"]
 description = "A library for logging and printing on both native platforms and WebAssembly."
 edition = "2021"
 
@@ -9,7 +9,7 @@ edition = "2021"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-log = "0.4.26"
+log = "0.4.34"
 
 [features]
 default = ["debug"]
@@ -17,10 +17,10 @@ debug = ["dep:console_error_panic_hook"]
 
 [target.wasm32-unknown-unknown.dependencies]
 wasm-logger = "0.2.0"
-web-sys = "0.3.77"
-wasm-bindgen = "0.2.100"
+web-sys = "0.3.104"
+wasm-bindgen = "0.2.127"
 console_error_panic_hook = { version = "0.1.7", optional = true }
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-env_logger = "0.11.6"
+env_logger = "0.11.11"
 

@@ -1,6 +1,3 @@
-
-use log::{Level, error, warn, info, debug, trace};
-
 pub mod prelude {
 	pub use log::{Level, error, warn, info, debug, trace};
 	pub use super::println;
@@ -8,10 +5,10 @@ pub mod prelude {
 } // mod prelude
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub use WebAssembly::*;
+pub use webassembly::*;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-mod WebAssembly {
+mod webassembly {
 
 	#[cfg(feature = "debug")]
 	pub use console_error_panic_hook;
@@ -27,40 +24,39 @@ mod WebAssembly {
 	} // end macro_rules! println
 	pub use println as log;
 
-	pub fn init ( level: log::Level ) {
-
+	pub fn init (level: log::Level) {
 		#[cfg(feature = "debug")]
 		console_error_panic_hook::set_once();
 		wasm_logger::init(wasm_logger::Config::new(
 			level
 		)); // end wasm_logger:init
-
 	} // end fn init
 
-} // end mod WebAssembly
+} // end mod webassembly
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-pub use Native::*;
+pub use native::*;
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-mod Native {
+mod native {
 
 	use env_logger::{Builder, Env};
 	use std::io::Write;
 	pub use std::println;
 	pub use std::println as log;
 
-	pub fn init ( level: log::Level ) {
-		Builder::from_env(Env::default().default_filter_or(
+	pub fn init (level: log::Level) {
+		let _ = Builder::from_env(Env::default().default_filter_or(
 			level.as_str()
 		)).format(|buf, record| {
 			writeln! ( buf, "{}:{} [{}] {}",
 				record.file().unwrap_or("unknown"),
                 record.line().unwrap_or(0),
 				record.level(),
-                record.args()		)
-		}).init();
+                record.args()
+			)
+		}).try_init();
 	} // end fn init
 
-} // end mod Native
+} // end mod native
 
