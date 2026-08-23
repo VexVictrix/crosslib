@@ -1,6 +1,6 @@
 [package]
 name = "crosslog"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["VexVictrix <vexvictrix@gmail.com>"]
 description = "A library for logging and printing on both native platforms and WebAssembly."
 edition = "2021"
