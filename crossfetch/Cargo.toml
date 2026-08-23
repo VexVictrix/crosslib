@@ -1,7 +1,7 @@
 [package]
 name = "crossfetch"
-version = "0.5.0"
-authors = ["Deathaclops <deathaclops@gmail.com>"]
+version = "0.5.1"
+authors = ["VexVictrix <vexvictrix@gmail.com>"]
 description = "A library for fetching local and remote files on both native platforms and WebAssembly"
 edition = "2024"
 
@@ -9,11 +9,11 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-reqwest = "0.12"
-wasm-bindgen = "0.2"
+reqwest = "0.13.4"
+wasm-bindgen = "0.2.127"
 
 [target.wasm32-unknown-unknown.dependencies]
-wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Headers", "Request", "RequestInit", "RequestMode", "Response", "Window", "TextDecoder"] }
-js-sys = "0.3"
+wasm-bindgen-futures = "0.4.77"
+web-sys = { version = "0.3.104", features = ["Headers", "Request", "RequestInit", "RequestMode", "Response", "Window", "TextDecoder"] }
+js-sys = "0.3.104"
 
