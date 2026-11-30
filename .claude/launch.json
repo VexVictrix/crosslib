@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "web-demo-threads",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["crossthreads/web-demo/serve.py", "8731"],
+      "port": 8731
+    },
+    {
+      "name": "web-demo-single",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["crossthreads/web-demo/serve.py", "8732", "--no-isolation"],
+      "port": 8732
+    }
+  ]
+}

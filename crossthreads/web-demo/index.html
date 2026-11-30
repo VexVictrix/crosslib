@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crossthreads checks</title>
+<style>
+	body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; background: #fff; color: #111; }
+	pre { white-space: pre-wrap; }
+	.pass { color: #0a6b2c; } .fail { color: #b3261e; font-weight: 600; }
+	@media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } .pass { color: #6dd58c; } .fail { color: #ff8a80; } }
+</style>
+</head>
+<body>
+<h1>crossthreads checks</h1>
+<p id="mode">Loading…</p>
+<pre id="out"></pre>
+<script type="module">
+	// Pick the build the page can run: shared memory needs cross-origin isolation.
+	const threaded = self.crossOriginIsolated;
+	const pkg = threaded ? './pkg-threads/web_demo.js' : './pkg-single/web_demo.js';
+	document.getElementById('mode').textContent =
+		`crossOriginIsolated=${threaded}, loading ${pkg}`;
+	const out = document.getElementById('out');
+	try {
+		const { default: init, run_checks } = await import(pkg);
+		await init();
+		const lines = await run_checks();
+		out.innerHTML = lines
+			.map((l) => `<span class="${l.startsWith('PASS') ? 'pass' : 'fail'}">${l}</span>`)
+			.join('\n');
+		const failed = lines.filter((l) => !l.startsWith('PASS')).length;
+		document.title = failed ? `FAIL (${failed})` : 'PASS';
+		window.crossthreadsResults = lines;
+	} catch (e) {
+		out.innerHTML = `<span class="fail">ERROR ${e?.stack ?? e}</span>`;
+		document.title = 'ERROR';
+		throw e;
+	}
+</script>
+</body>
+</html>

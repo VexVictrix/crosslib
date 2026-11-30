@@ -1,0 +1,43 @@
+[package]
+name = "crossthreads"
+version = "0.1.0"
+authors = ["VexVictrix <vexvictrix@gmail.com>"]
+description = "Async tasks on a thread pool with one API on native platforms and WebAssembly."
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[features]
+# Enter a small Tokio runtime on crossthreads' threads so Tokio-based futures work (native only).
+tokio = ["dep:tokio"]
+# `spawn_isolated`: serde-typed jobs that also run in parallel without SharedArrayBuffer.
+isolate = ["dep:serde", "dep:postcard"]
+
+[dependencies]
+async-channel = "2.5.0"
+async-lock = "3.5.0"
+futures-channel = "0.3.34"
+futures-lite = "2.6.1"
+serde = { version = "1.0.229", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+async-executor = "1.14.1"
+futures-timer = "3.0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"], optional = true }
+
+# Threaded browser builds: the main thread may never block, so nothing it touches may use a
+# std mutex. The pool is built from async-task + concurrent-queue, and event-listener (under
+# async-lock / async-channel) uses a spinning critical section instead of std::sync::Mutex.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown", target_feature = "atomics"))'.dependencies]
+async-task = "4.7"
+concurrent-queue = "2.5"
+critical-section = "1.2"
+event-listener = { version = "5.4", features = ["critical-section"] }
+
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }

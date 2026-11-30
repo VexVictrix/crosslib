@@ -1,0 +1,20 @@
+# Browser check-suite and example for crossthreads. Its own workspace, because the threaded
+# build needs nightly flags. Build with ./build.sh, serve with ./serve.py.
+[package]
+name = "web-demo"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+crossthreads = { path = "..", features = ["isolate"] }
+crossfetch = { path = "../../crossfetch" }
+# Must match the wasm-bindgen CLI version used by build.sh.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-time = "1.1"
+
+[workspace]
