@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>crosscomponent web tests</title>
+<pre id="out">running…</pre>
+<script type="module">
+	import init, { run_tests } from "./pkg/web_test.js";
+	const out = document.getElementById("out");
+	try {
+		await init();
+		const shim = new URL("./vendor/preview2-shim/dist/browser/index.js", location.href).href;
+		const report = await run_tests("../fixtures/target/wasm32-wasip2/release/", shim);
+		out.textContent = report;
+		window.testReport = report;
+	} catch (e) {
+		out.textContent = `FAIL harness: ${e?.stack ?? e}`;
+		window.testReport = out.textContent;
+	}
+</script>

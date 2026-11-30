@@ -130,7 +130,11 @@ impl Runtime {
 
 	/// Runs a WASI command (`wasi:cli/run`). `Ok` if it returned success or exited with 0.
 	pub async fn run(&mut self, id: ComponentId) -> Result<(), Error> {
-		match self.call(id, "wasi:cli/run@0.2.0", "run", &[]).await?.as_slice() {
+		let out = match self.call(id, "wasi:cli/run@0.2.0", "run", &[]).await {
+			Err(Error::Exit(0)) => return Ok(()),
+			other => other?,
+		};
+		match out.as_slice() {
 			[Val::Result(Ok(_))] => Ok(()),
 			[Val::Result(Err(_))] => Err(Error::Exit(1)),
 			other => Err(Error::Type(format!("wasi:cli/run returned {other:?}"))),
@@ -192,6 +196,16 @@ impl Runtime {
 	pub fn stderr(&self, id: ComponentId) -> Result<String, Error> {
 		self.inner.output(id, true)
 	}
+}
+
+/// Sets where the browser backend loads WASI from: the `dist/browser/index.js` of
+/// `@bytecodealliance/preview2-shim` 0.32 or newer. Defaults to a pinned jsDelivr URL; set it
+/// to a self-hosted copy for offline use or a strict CSP. Does nothing natively.
+pub fn set_wasi_shim_url(url: &str) {
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	backend::set_wasi_shim_url(url);
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	let _ = url;
 }
 
 /// Why a runtime operation failed.

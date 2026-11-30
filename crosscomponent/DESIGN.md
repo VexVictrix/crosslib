@@ -7,7 +7,7 @@ runtime, with one Rust API natively and in the browser. Components are **untrust
 | Backend | Selected when | Status |
 |---|---|---|
 | Native | not `wasm32-unknown-unknown` | working: wasmtime + wasmtime-wasi |
-| Web | `wasm32-unknown-unknown` | planned: jco's transpiler compiled into the host |
+| Web | `wasm32-unknown-unknown` | working: jco's transpiler compiled into the host + preview2-shim |
 
 A JavaScript SDK for browsers without a Rust host comes after the Rust web backend, as a
 thin wrapper around it, so the linking rules live in one place.
@@ -24,6 +24,7 @@ rt.run(id).await                                          // wasi:cli/run
 rt.unload(id)                                             // Err(InUse) if others link to it
 rt.unload_with_dependents(id) -> Vec<ComponentId>         // dependents first
 rt.components(), rt.exports(id), rt.dependencies(id), rt.stdout(id), rt.stderr(id)
+set_wasi_shim_url(url)                                    // browser: where WASI comes from
 Val                                                       // dynamic component-model values
 Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing granted
 ```
@@ -74,51 +75,90 @@ A component that trapped is poisoned and can only be unloaded.
 - The calls are synchronous inside `async fn`s. wasmtime-wasi drives its own Tokio, so don't
   call from a current-thread Tokio runtime.
 
-## Web (plan)
+## Web
 
-The browser has no component model, so components are transpiled into JavaScript plus
-core modules, as jco does. The first prototype keeps jco's semantics and avoids
-reimplementing the canonical ABI.
+The browser has no component model, so each component is transpiled to JavaScript plus
+core modules, as `jco transpile` does, and the browser instantiates those. Reusing jco keeps
+its canonical-ABI implementation and semantics instead of writing our own.
 
-1. **Transpile in-process.** `js-component-bindgen` (the Rust crate behind
-   `jco transpile`) compiles to `wasm32-unknown-unknown`: about 3.9 MB of wasm, 1.1 MB
-   gzipped, as measured. So the host needs no JS tooling or CDN. It runs with
-   `instantiation_mode: Async`, and the generated JS is imported from a Blob URL, as in the
-   proof of concept. A cargo feature can drop the transpiler for hosts that ship components
-   already transpiled at build time.
-2. **Types.** Converting between `Val` and JS values needs each function's signature (a JS
-   number could be u32 or f32). Decode the component's WIT with `wit-parser` in Rust,
-   which also gives the import list for link-time checks without instantiating.
-3. **Values** follow jco's conventions:
+- **Transpiling happens inside the host.** `js-component-bindgen`, the Rust crate behind
+  jco, compiles to `wasm32-unknown-unknown`. It's called with
+  `instantiation_mode: Async` and `base64_cutoff: 0`, so core modules come out as separate
+  files. The generated JS is imported from a Blob URL (`web.js`), and core modules are
+  compiled from the transpiler's output when the generated code asks for them. The host
+  needs no JS tooling or CDN for this step.
+  - **Size:** the test harness is 9.4 MB of wasm, 1.6 MB gzipped, and the transpiler is
+    most of it.
+  - **Transpiled glue:** about 300 KB of JS per component, parsed each time a component is
+    loaded.
+- **Types.** The component's WIT is decoded with `wit-parser` 0.259 (the version
+  js-component-bindgen uses), so converting between `Val` and JS follows the declared types:
+  a JS number becomes a `u32`, `f32` and so on according to the signature.
+- **Values** follow jco's conventions:
 
-   | WIT | JS |
-   |---|---|
-   | u64/s64 | BigInt |
-   | records | objects with camelCase keys |
-   | variants | `{tag, val}` |
-   | enums | strings |
-   | flags | objects of booleans |
-   | `option<T>` | `T` or `undefined` |
-   | `result` | a return value, or a thrown `ComponentError` |
-   | `list<u8>` etc. | typed arrays |
-4. **Imports.** The import object for a component maps interface names to JS objects.
-   Host interfaces become `wasm_bindgen` closures that convert to `Val`, call the
-   `HostFn` and convert back. Interfaces provided by other components are the provider's
-   export objects, passed through directly with no conversion. Reentrancy and the
-   dependency graph are tracked in Rust, as natively.
-5. **WASI.** `@bytecodealliance/preview2-shim` (pinned version), with no filesystem or
-   network capabilities granted. Mapping `Config` (args, env, stdout capture) onto it still
-   needs checking. Replacing it with a Rust implementation of the WASI subset is a later
-   option.
-6. **Limits.** The browser can't interrupt wasm, and it can't count fuel. Because we hold
-   each core module's bytes before instantiating, two things are possible:
-   - **memory:** rewrite the memory section's maximum;
-   - **fuel:** inject metering into the core module (a counter decremented per block that
-     traps at zero).
+  | WIT | JS |
+  |---|---|
+  | u64/s64 | BigInt |
+  | records, flags | objects with lowerCamelCase keys (flags map to booleans) |
+  | variants | `{tag, val}` with the kebab-case tag |
+  | enums | strings |
+  | `option<T>` | `T` or `undefined`; `{tag}` if `T` is itself an option |
+  | nested `result` | `{tag: "ok"\|"err", val}` |
+  | `list<number>` | typed arrays |
+  | function names | lowerCamelCase |
 
-   Until then `fuel`/`max_memory` are native-only, and the robust browser answer for a
-   runaway mod is a runtime in a worker that can be terminated (crossthreads).
-7. **Unloading** drops the instance's JS objects; the GC frees them.
+  An exported function that returns a `result` returns the ok payload, or throws a
+  `ComponentError` whose `payload` is the err payload. A host import may also return
+  `{tag, val}` directly, which is what host functions do.
+- **Import keys.** The generated code looks imports up by *unversioned* interface name
+  (`test:fixtures/math`), using the list `transpile` returns. Each key is matched to the
+  versioned WIT import and resolved as natively:
+  - **Host interface:** an object of `variadic` JS functions that wrap Rust closures.
+  - **Provider component:** the provider's own export object, wrapped by
+    `guardInterface`. Values pass straight through, because jco's conventions are the same
+    on both sides. The guard tracks a per-component `busy` flag, so re-entering a busy
+    component raises `Error::Reentrant`.
+- **Errors.** A host function's error is stored in the runtime's `pending` slot, and a
+  marked JS `Error` is thrown to unwind the guest. It isn't a `WebAssembly.RuntimeError`,
+  so jco doesn't mark the component trapped. jco's result-import glue rethrows `Error`
+  instances, so the error isn't turned into an err value. The outermost caller then returns
+  the pending error. `ComponentExit` maps to `Error::Exit`, and anything else to
+  `Error::Trap`.
+- **WASI.** `@bytecodealliance/preview2-shim` 0.32's browser build is loaded with
+  `import()` from `set_wasi_shim_url`. The default is a pinned jsDelivr URL, and the tests
+  serve a vendored copy. The browser build only uses relative imports, so a plain static
+  copy works. `wasiImports` builds each component's imports itself rather than using
+  `WASIShim`, so it can sandbox:
+  - **cli:** `createCli` with the component's own args, env and stdout/stderr (discard,
+    console, or a capture sink);
+  - **filesystem:** no preopened directories;
+  - **outgoing HTTP:** fails with `access-denied`;
+  - **sockets:** the shim's browser sockets are all `not-supported`.
+
+  Clocks and random are the shim's shared ones.
+- **Unloading** drops the instance, its closures and its JS objects; the GC frees them.
+- **Not enforced yet:** `fuel` and `max_memory`. The browser can't interrupt wasm. Because
+  we hold each core module's bytes before instantiating, two fixes are possible later:
+  - **memory:** rewrite the memory section's maximum;
+  - **fuel:** inject metering into the core module (a counter decremented per block that
+    traps at zero).
+
+  For now, the robust answer to a runaway mod in the browser is a runtime in a worker that
+  can be terminated.
+
+## Tests
+
+`tests/scenarios/mod.rs` holds one suite of scenarios that return `Err(message)` instead of
+panicking. `tests/native.rs` runs it with `cargo test`. `web-test/` runs it in headless
+Chromium:
+
+```
+web-test/build.sh
+node web-test/run.mjs
+```
+
+`build.sh` builds the fixtures, runs wasm-bindgen 0.2.130 and vendors the shim. The fuel
+scenario is native-only.
 
 ## Constraints that shape it
 
@@ -133,8 +173,9 @@ reimplementing the canonical ABI.
 ## Roadmap
 
 1. ✅ Native backend, dynamic linking, unloading, sandbox config, fixtures + tests.
-2. Web backend as above, with the same `tests/` scenarios run in headless Chromium
-   (shared fixtures in `fixtures/`).
+2. ✅ Web backend (jco transpiler in-process + preview2-shim), same scenarios in Chromium.
+   Next: a feature to drop the transpiler for hosts that ship pre-transpiled components,
+   and caching transpiled output.
 3. Resources across components: one handle table per runtime, mediated by the host.
    Typed bindings over `Val` (a `bindgen!`-style macro from WIT).
 4. Browser limits (metering and memory rewriting), and an optional worker-isolated runtime.

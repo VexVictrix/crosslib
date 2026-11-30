@@ -23,7 +23,12 @@ rt.run(cli).await?;
 rt.unload_with_dependents(core)?;                   // removes `mod` too
 ```
 
-Natively this runs on wasmtime. The browser backend is not implemented yet; see
-[DESIGN.md](DESIGN.md) for the plan, the linking rules and what isn't supported yet.
+Natively this runs on wasmtime. In the browser, components are transpiled in-process with
+jco's Rust core and WASI comes from `@bytecodealliance/preview2-shim` (point
+`crosscomponent::set_wasi_shim_url` at a self-hosted copy for offline use). Fuel and memory
+limits are native-only for now. See [DESIGN.md](DESIGN.md) for the linking rules, the
+sandbox and what isn't supported yet.
 
 Tests build the guest components in `fixtures/` and need `rustup target add wasm32-wasip2`.
+`cargo test` runs them natively; `web-test/build.sh && node web-test/run.mjs` runs the same
+scenarios in headless Chromium.
