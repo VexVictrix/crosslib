@@ -301,6 +301,15 @@ pub fn set_wasi_shim_url(url: &str) {
 	let _ = url;
 }
 
+/// Experimental: transpile options for the browser backend, for benchmarking. Not stable.
+#[doc(hidden)]
+pub fn __set_transpile_options(fast_path: bool, runtime_url: Option<&str>) {
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	backend::set_transpile_options(fast_path, runtime_url);
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	let _ = (fast_path, runtime_url);
+}
+
 /// Why a runtime operation failed.
 #[derive(Debug)]
 pub enum Error {

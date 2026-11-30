@@ -22,7 +22,9 @@ const server = createServer(async (req, res) => {
 	}
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
-const url = `http://127.0.0.1:${server.address().port}/web-test/index.html`;
+// Flags: --fast (perf_sync_fast_path), --runtime (external jco-cm-runtime), --bench.
+const query = ["fast", "runtime", "bench"].filter((f) => process.argv.includes(`--${f}`)).join("&");
+const url = `http://127.0.0.1:${server.address().port}/web-test/index.html?${query}`;
 
 const browser = await chromium.launch({ args: ["--js-flags=--expose-gc"] });
 const page = await browser.newPage();

@@ -9,7 +9,7 @@ use crate::{
 	limits::{self, Limits},
 };
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
-use js_component_bindgen::{InstantiationMode, TranspileOpts, transpile};
+use js_component_bindgen::{InstantiationMode, TranspileConfig, TranspileOpts, transpile_with_config};
 use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
 use std::{
 	cell::RefCell,
@@ -112,8 +112,15 @@ struct Cx<'a> {
 const DEFAULT_SHIM_URL: &str = "https://cdn.jsdelivr.net/npm/@bytecodealliance/preview2-shim@0.32.0/dist/browser/index.js";
 
 thread_local! {
+	/// Experimental transpile settings: (perf_sync_fast_path, external CM runtime base URL).
+	static TRANSPILE: RefCell<(bool, Option<String>)> = const { RefCell::new((false, None)) };
 	static SHIM_URL: RefCell<String> = RefCell::new(DEFAULT_SHIM_URL.to_string());
 	static SHIMS: RefCell<HashMap<String, JsValue>> = RefCell::new(HashMap::new());
+}
+
+#[doc(hidden)]
+pub fn set_transpile_options(fast_path: bool, runtime_url: Option<&str>) {
+	TRANSPILE.with(|t| *t.borrow_mut() = (fast_path, runtime_url.map(str::to_string)));
 }
 
 pub fn set_wasi_shim_url(url: &str) {
@@ -196,7 +203,13 @@ impl Runtime {
 			base64_cutoff: 0,
 			..Default::default()
 		};
-		let out = transpile(bytes, opts).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))?;
+		let (fast, runtime) = TRANSPILE.with(|t| t.borrow().clone());
+		let mut cfg = TranspileConfig::builder().opts(opts).perf_sync_fast_path(fast).build();
+		if runtime.is_some() {
+			cfg.cm_runtime_sync_imports = Some(true);
+		}
+		cfg.cm_runtime_es_module = runtime;
+		let out = transpile_with_config(bytes, cfg).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))?;
 
 		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
 		let state = new_state(name, &fuel);

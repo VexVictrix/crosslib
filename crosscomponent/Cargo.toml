@@ -23,7 +23,7 @@ wasmtime-wasi = "51"
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 # The Rust core of jco: transpiles components to JavaScript + core modules in-process.
-js-component-bindgen = { version = "2.20", default-features = false, features = ["transpile-bindgen"] }
+js-component-bindgen = { version = "2.20", default-features = false, features = ["transpile-bindgen", "wit-parser-259", "external-runtime"] }
 # Same version js-component-bindgen uses, for reading a component's WIT types.
 wit-parser = { version = "0.259", default-features = false, features = ["decoding"] }
 heck = "0.5"
