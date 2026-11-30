@@ -58,6 +58,9 @@ limits work on both: natively via wasmtime, in browsers by rewriting each compon
 modules before they're compiled. See [DESIGN.md](DESIGN.md) for the linking rules, the
 sandbox and what isn't supported yet.
 
+For JavaScript without a Rust host, `js/` is the npm package `crosscomponent`: the same engine
+with a JS API (see [js/README.md](js/README.md)).
+
 Tests build the guest components in `fixtures/` and need `rustup target add wasm32-wasip2`.
 `cargo test` runs them natively; `web-test/build.sh && node web-test/run.mjs` runs the same
 scenarios in headless Chromium.

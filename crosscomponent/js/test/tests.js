@@ -1,0 +1,177 @@
+// Browser tests of the SDK's public API (../index.js), on the fixtures in ../../fixtures.
+// Run with `node test/run.mjs` after ./build.sh.
+
+import { Runtime, inspect, setWasiShimUrl } from "../index.js";
+
+const FIXTURES = new URL("../../fixtures/target/wasm32-wasip2/release/", import.meta.url);
+const cache = new Map();
+async function wasm(name) {
+	if (!cache.has(name)) cache.set(name, new Uint8Array(await (await fetch(new URL(`${name}.wasm`, FIXTURES))).arrayBuffer()));
+	return cache.get(name);
+}
+
+function same(a, b) {
+	if (a === b) return true;
+	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+	const ka = Object.keys(a);
+	return ka.length === Object.keys(b).length && ka.every((k) => same(a[k], b[k]));
+}
+function eq(actual, expected, what) {
+	if (!same(actual, expected)) throw new Error(`${what}: expected ${show(expected)}, got ${show(actual)}`);
+}
+const show = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? `${x}n` : x));
+async function rejects(promise, kind, what) {
+	try {
+		await promise;
+	} catch (e) {
+		if (e?.kind === kind) return e;
+		throw new Error(`${what}: expected a ${kind} error, got ${e?.kind}: ${e?.message ?? e}`);
+	}
+	throw new Error(`${what}: expected a ${kind} error`);
+}
+
+const MATH = "test:fixtures/math";
+const symbolDispose = Symbol.dispose || Symbol.for("dispose");
+
+const tests = {
+	async "values and host functions"() {
+		const rt = await Runtime.create();
+		const logged = [];
+		rt.hostFunc("test:fixtures/log", "log", (msg) => void logged.push(msg));
+		const p = await rt.load("provider", await wasm("provider"));
+		eq(await rt.call(p, MATH, "add", [1, 2]), 3, "add");
+		eq(await rt.call(p, MATH, "greet", ["js"]), "hello, js!", "greet");
+		eq(logged, ["greeting js"], "log");
+		eq(await rt.call(p, MATH, "translate", [{ x: 1, y: 5 }, 10]), { x: 11, y: 5 }, "translate");
+		eq(await rt.call(p, MATH, "area", [{ tag: "circle", val: 2 }]), { tag: "ok", val: 12n }, "area");
+		eq(await rt.call(p, MATH, "area", [{ tag: "empty" }]), { tag: "err", val: "empty shape" }, "area empty");
+		eq(rt.exports(p), ["test:fixtures/math@0.1.0"], "exports");
+	},
+
+	async "linking, batches and reload"() {
+		const rt = await Runtime.create();
+		rt.hostFunc("test:fixtures/log", "log", () => {});
+		const [c, p] = await rt.loadAll([
+			{ name: "consumer", bytes: await wasm("consumer") },
+			{ name: "provider", bytes: await wasm("provider") },
+		]);
+		eq(rt.dependencies(c), [p], "dependencies");
+		const expected = '42 hello, consumer! (6, 3) Ok(18) Err("empty shape")';
+		eq(await rt.call(c, "test:fixtures/app", "run"), expected, "run");
+		await rt.reload(p, await wasm("provider"));
+		eq(rt.components(), [p, c], "same ids after reload");
+		eq(await rt.call(c, "test:fixtures/app", "run"), expected, "run after reload");
+		eq(rt.unloadWithDependents(p), [c, p], "unload");
+	},
+
+	async "errors"() {
+		const rt = await Runtime.create({ stdout: "capture" });
+		rt.hostFunc("test:fixtures/log", "log", () => {
+			throw new Error("no logging");
+		});
+		await rejects(rt.load("consumer", await wasm("consumer")), "UnresolvedImport", "consumer alone");
+		const p = await rt.load("provider", await wasm("provider"));
+		const e = await rejects(rt.call(p, MATH, "greet", ["x"]), "Host", "host error");
+		eq(e.message, "host function failed: no logging", "host error message");
+		await rejects(rt.call(p, MATH, "add", ["x", 1]), "Type", "wrong argument");
+		await rejects(rt.call(p, MATH, "nope"), "NoSuchExport", "missing export");
+		const denied = await rejects(rt.load("provider", await wasm("provider"), { allowImports: [] }), "Denied", "denied");
+		eq([denied.component, denied.import], ["provider", "test:fixtures/log@0.1.0"], "denied import");
+		const spin = await wasm("spin");
+		await rejects(rt.call(await rt.load("spin", spin, { timeout: 200 }), "test:fixtures/app", "run"), "Timeout", "timeout");
+		await rejects(rt.call(await rt.load("spin", spin, { fuel: 1_000_000 }), "test:fixtures/app", "run"), "OutOfFuel", "fuel");
+		// Synchronous methods can't wait for a running operation.
+		const pending = rt.call(p, MATH, "add", [1, 1]);
+		try {
+			rt.components();
+		} catch (err) {
+			eq(err.kind, "Busy", "busy");
+		}
+		await pending;
+	},
+
+	async "host resources"() {
+		const rt = await Runtime.create();
+		const G = "test:fixtures/game";
+		const world = new Map();
+		let next = 0;
+		let badDrops = 0;
+		const entity = rt.hostResource(G, "entity", (rep) => {
+			if (!world.delete(rep)) badDrops++;
+		});
+		const spawn = (name, x) => {
+			world.set(++next, { name, x });
+			return entity.own(next);
+		};
+		const of = (handle) => world.get(entity.repOf(handle));
+		rt.hostFunc(G, "[constructor]entity", (name) => spawn(name, 0));
+		rt.hostFunc(G, "[static]entity.spawn", (x) => spawn(`spawned${x}`, x));
+		rt.hostFunc(G, "[method]entity.name", (self) => of(self).name);
+		rt.hostFunc(G, "[method]entity.move-by", (self, dx) => (of(self).x += dx));
+		rt.hostFunc(G, "despawn", (e) => void world.delete(entity.repOf(e)));
+		rt.hostFunc(G, "count", () => world.size);
+		const m = await rt.load("host-mod", await wasm("host_mod"));
+		eq(await rt.call(m, "test:fixtures/app", "run"), "a x=5 y=7 counts=2,1,0", "run");
+		eq(world.size, 0, "entities left");
+		const handle = await rt.call(m, "test:fixtures/keeper", "handoff");
+		eq(entity.repOf(handle) !== undefined && world.size === 1, true, "handoff");
+		eq(await rt.call(m, "test:fixtures/keeper", "inspect", [handle]), "handed at 0", "lend it back");
+		// Handles given to the host aren't dropped again when garbage-collected.
+		if (globalThis.gc) {
+			for (let i = 0; i < 5; i++) {
+				globalThis.gc();
+				await new Promise((r) => setTimeout(r, 10));
+			}
+		}
+		eq(badDrops, 0, "drops of entities that don't exist");
+	},
+
+	async "component resources"() {
+		const rt = await Runtime.create();
+		const C = "test:fixtures/counters";
+		const p = await rt.load("counter-provider", await wasm("counter_provider"));
+		const live = () => rt.call(p, C, "live");
+		const c = await rt.call(p, C, "[constructor]counter", [5]);
+		eq(await rt.call(p, C, "[method]counter.increment", [c]), 6, "increment");
+		const [list, extra] = await rt.call(p, C, "split", [c]);
+		eq([await rt.call(p, C, "[method]counter.get", [list[1]]), await rt.call(p, C, "[method]counter.get", [extra])], [12, 18], "split");
+		eq(await live(), 4, "live after split");
+		for (const r of [...list, extra]) r[symbolDispose]();
+		eq(await live(), 1, "after disposing");
+		eq(await rt.call(p, C, "consume", [c]), 6, "consume");
+		eq(await live(), 0, "after consume");
+	},
+
+	async "top-level functions and WASI"() {
+		const rt = await Runtime.create({ args: ["hello", "a", "b"], env: { GREETING: "hi" }, stdout: "capture", stderr: "capture" });
+		const h = await rt.load("hello", await wasm("hello"));
+		await rt.run(h);
+		eq(rt.stdout(h), "hello from wasi: a b\n", "stdout");
+		eq(rt.stderr(h), "GREETING=hi\n", "stderr");
+		rt.hostFunc("", "scale", (x) => x * 10).hostFunc("", "log-line", () => {});
+		const t = await rt.load("toplevel", await wasm("toplevel"));
+		eq(await rt.call(t, "", "run", [4]), "40", "top-level run");
+	},
+
+	async "inspect"() {
+		const info = await inspect(await wasm("provider"));
+		eq(info.requires, ["test:fixtures/log@0.1.0"], "requires");
+		eq(info.exports, ["test:fixtures/math@0.1.0"], "exports");
+		const top = await inspect(await wasm("toplevel"));
+		eq([top.importFuncs, top.exportFuncs], [["log-line", "scale"], ["run"]], "top-level");
+	},
+};
+
+export async function runTests() {
+	await setWasiShimUrl(new URL("./vendor/preview2-shim/dist/browser/index.js", import.meta.url).href);
+	const lines = [];
+	for (const [name, test] of Object.entries(tests)) {
+		try {
+			await test();
+			lines.push(`ok ${name}`);
+		} catch (e) {
+			lines.push(`FAIL ${name}: ${e?.kind ? `[${e.kind}] ` : ""}${e?.message ?? e}`);
+		}
+	}
+	return lines.join("\n");
+}

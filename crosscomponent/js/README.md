@@ -1,0 +1,75 @@
+# crosscomponent (JavaScript)
+Load WebAssembly components in the browser and link them to each other at runtime. Components
+are sandboxed: they get nothing unless you grant it, and fuel, memory and time limits stop
+runaway ones. The same engine as the Rust crate, compiled to wasm.
+
+```js
+import { Runtime } from "crosscomponent";
+
+const rt = await Runtime.create({ stdout: "inherit", fuel: 100_000_000, timeout: 1000 });
+
+// Interfaces your page offers to components.
+rt.hostFunc("game:api/log@1.0.0", "log", (msg) => console.log("mod says", msg));
+
+// Resource types your page defines: handles carry your own id (`rep`).
+const entities = new Map();
+const entity = rt.hostResource("game:api/world@1.0.0", "entity", (rep) => entities.delete(rep));
+rt.hostFunc("game:api/world@1.0.0", "[constructor]entity", (name) => {
+	const rep = entities.size + 1;
+	entities.set(rep, { name, x: 0 });
+	return entity.own(rep);
+});
+rt.hostFunc("game:api/world@1.0.0", "[method]entity.move-by", (self, dx) => (entities.get(entity.repOf(self)).x += dx));
+
+const core = await rt.load("core", await fetch("core.wasm"));   // exports game:mod/math
+const mod = await rt.load("mod", await fetch("mod.wasm"));      // imports it from `core`
+await rt.call(mod, "game:mod/plugin", "on-tick", [0.016]);
+
+rt.unloadWithDependents(core);                                  // removes `mod` too
+```
+
+**Values** follow [jco](https://github.com/bytecodealliance/jco)'s conventions:
+
+| WIT | JavaScript |
+|---|---|
+| numbers | numbers (`bigint` for 64-bit integers) |
+| records | objects with camelCase fields |
+| variants | `{ tag, val }` |
+| enums | strings |
+| flags | objects of booleans |
+| options | `T \| undefined` |
+| lists of numbers | typed arrays |
+| `result` (returned by a call) | `{ tag: "ok" \| "err", val }` |
+
+Arguments are checked against the function's types. Failures throw an `Error` with a
+`kind`: `"Timeout"`, `"OutOfFuel"`, `"Denied"`, `"UnresolvedImport"`, `"Host"`, and so on.
+
+- **`Config`** (for `Runtime.create`, or per component in `load`):
+  - `args`, `env`;
+  - `stdout` / `stderr`: `"discard"`, `"inherit"` or `"capture"`;
+  - `fuel`, `maxMemory`, and `timeout` (milliseconds, per call);
+  - `allowImports`: patterns such as `"wasi:cli/*"` or `"game:api/world"`.
+- **Linking:** each import comes from the host, or from the most recently loaded component
+  exporting it. Choose a different one with `rt.setProvider(iface, name)`.
+  - `rt.loadAll([...])` loads a batch in dependency order.
+  - `rt.reload(id, bytes)` swaps a component and re-links what depends on it.
+  - `inspect(bytes)` lists a component's imports and exports without loading it.
+- **Resources:**
+  - **Defined by your page:** handles are made with `ResourceType.own(rep)`, and read with
+    `repOf(handle)`.
+  - **Defined by components:** you get the component's objects. Pass them back to any
+    component, or release them with `obj[Symbol.dispose]()`.
+- **WASI** comes from `@bytecodealliance/preview2-shim` 0.32, loaded from jsDelivr by default.
+  Point `setWasiShimUrl(url)` at a self-hosted copy of its `dist/browser/index.js` for
+  offline use or a strict CSP.
+- **Caching:** transpiled components are cached in memory and in IndexedDB
+  (`setPersistentCache(false)` turns that off).
+- **Concurrency:** operations run one at a time. A synchronous method called while one is
+  running throws `"Busy"`.
+
+## Building and testing
+
+```sh
+./build.sh          # cargo + wasm-bindgen 0.2.130 into dist/, fixtures, vendored WASI shim
+node test/run.mjs   # the tests in test/tests.js, in headless Chromium (Playwright)
+```

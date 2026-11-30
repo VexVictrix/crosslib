@@ -29,6 +29,8 @@ mod val;
 pub use inspect::{ComponentInfo, inspect};
 pub use name::InterfaceName;
 pub use val::{Resource, ResourceType, Val};
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub use backend::JsHandles;
 
 /// Generates typed Rust bindings from WIT (feature `bindgen`, on by default).
 ///
@@ -61,6 +63,18 @@ use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ComponentId(u64);
 
+impl ComponentId {
+	/// The id as a number (as the JS SDK exposes it).
+	pub fn index(self) -> u64 {
+		self.0
+	}
+
+	/// The id with this number.
+	pub fn from_index(index: u64) -> Self {
+		ComponentId(index)
+	}
+}
+
 impl fmt::Display for ComponentId {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "#{}", self.0)
@@ -81,12 +95,17 @@ pub(crate) struct HostDefs {
 	resources: typed::ResourceMap,
 	/// Interface -> the name of the component that should provide it (`set_provider`).
 	providers: BTreeMap<InterfaceName, String>,
+	/// Host functions written in JavaScript (the JS SDK), called with jco's values directly.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	js_funcs: BTreeMap<InterfaceName, BTreeMap<String, js_sys::Function>>,
 }
 
 /// One host interface, as seen by an importing component.
 pub(crate) struct HostInterface<'a> {
 	funcs: Option<&'a BTreeMap<String, HostFn>>,
 	resources: Option<BTreeMap<String, ResourceType>>,
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	js_funcs: Option<&'a BTreeMap<String, js_sys::Function>>,
 }
 
 impl HostDefs {
@@ -94,6 +113,13 @@ impl HostDefs {
 	pub(crate) fn interface(&self, wanted: &InterfaceName) -> Option<HostInterface<'_>> {
 		let funcs = self.funcs.iter().find(|(n, _)| wanted.accepts(n)).map(|(_, f)| f);
 		let resources = self.resources.read().unwrap().iter().find(|(n, _)| wanted.accepts(n)).map(|(_, r)| r.clone());
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+		{
+			let js_funcs = self.js_funcs.iter().find(|(n, _)| wanted.accepts(n)).map(|(_, f)| f);
+			(funcs.is_some() || resources.is_some() || js_funcs.is_some())
+				.then_some(HostInterface { funcs, resources, js_funcs })
+		}
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		(funcs.is_some() || resources.is_some()).then_some(HostInterface { funcs, resources })
 	}
 
@@ -106,6 +132,11 @@ impl HostDefs {
 impl HostInterface<'_> {
 	pub(crate) fn func(&self, name: &str) -> Option<HostFn> {
 		self.funcs?.get(name).cloned()
+	}
+
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub(crate) fn js_func(&self, name: &str) -> Option<js_sys::Function> {
+		self.js_funcs?.get(name).cloned()
 	}
 
 	pub(crate) fn resource(&self, name: &str) -> Option<ResourceType> {
@@ -267,6 +298,50 @@ impl Runtime {
 		let ty = self.inner.define_resource(Arc::new(drop));
 		self.host.resources.write().unwrap().entry(iface).or_default().insert(name.to_string(), ty);
 		Ok(ty)
+	}
+
+	/// Browser only (for the JS SDK): defines host function `func` of `interface` as a
+	/// JavaScript function, called with jco's JavaScript values rather than [`Val`]s:
+	/// numbers, `BigInt`s for 64-bit integers, objects with camelCase fields, `{tag, val}`
+	/// for variants and results, handle objects for resources. A method's first argument
+	/// is the handle. What it throws fails the component's call with [`Error::Host`].
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub fn host_func_js(&mut self, interface: &str, func: &str, f: js_sys::Function) -> Result<&mut Self, Error> {
+		let name = InterfaceName::parse(interface)?;
+		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), f);
+		Ok(self)
+	}
+
+	/// Browser only (for the JS SDK): [`host_resource`](Self::host_resource) with a
+	/// JavaScript drop callback, called with the `rep`.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub fn host_resource_js(&mut self, interface: &str, name: &str, drop: js_sys::Function) -> Result<ResourceType, Error> {
+		let iface = InterfaceName::parse(interface)?;
+		let ty = self.inner.define_resource_js(drop.into());
+		self.host.resources.write().unwrap().entry(iface).or_default().insert(name.to_string(), ty);
+		Ok(ty)
+	}
+
+	/// Browser only (for the JS SDK): [`call`](Self::call) with jco's JavaScript values (see
+	/// [`host_func_js`](Self::host_func_js)). A function returning a WIT `result` gives
+	/// `{tag: "ok" | "err", val}`. Resources a component returns are its JavaScript objects,
+	/// owned by the caller; they can be passed back to any component that imports the type.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub async fn call_js(
+		&mut self,
+		id: ComponentId,
+		interface: &str,
+		func: &str,
+		args: &js_sys::Array,
+	) -> Result<wasm_bindgen::JsValue, Error> {
+		self.inner.call_js(id, interface, func, args).await
+	}
+
+	/// Browser only (for the JS SDK): makes and reads JavaScript handles of host resource
+	/// type `ty`.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub fn js_handles(&self, ty: ResourceType) -> JsHandles {
+		self.inner.js_handles(ty)
 	}
 
 	/// The context typed bindings convert values with (see [`typed`]).

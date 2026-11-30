@@ -369,7 +369,7 @@ export function classifyError(e) {
 		if (Object.prototype.hasOwnProperty.call(e, "payload")) return { kind: "component", payload: e.payload };
 		if (e.crosscomponentTimeout) return { kind: "timeout" };
 		if (e.crosscomponentOutOfFuel) return { kind: "fuel" };
-		if (e.crosscomponentHost) return { kind: "host" };
+		if (e.crosscomponentHost) return { kind: "host", message: e.message };
 		if (e.crosscomponentReentrant) return { kind: "reentrant", message: e.crosscomponentReentrant };
 		if (e.exitError) return { kind: "exit", code: e.code };
 		if (e instanceof RangeError && /call stack/i.test(e.message)) return { kind: "trap", message: e.message };
@@ -566,4 +566,55 @@ export async function cachePut(key, source, imports, core) {
 			tx.onerror = tx.onabort = () => reject(tx.error);
 		});
 	} catch {}
+}
+
+// ---- For the JS SDK ----
+
+/**
+ * A host function written in JavaScript, as a component's import: what it throws (other
+ * than a `ComponentError`-style `{ payload }`, which is a result's err) fails the call as a
+ * host error. `owned` lists `[index, key]` of the parameters that are owned host handles.
+ */
+export function hostJs(f, owned) {
+	return function (...args) {
+		// Owned host handles passed to the host are the host's now (see `owned_handles`).
+		for (const [i, key] of owned) hostRep(args[i], key, true);
+		try {
+			return f.apply(this, args);
+		} catch (e) {
+			if (e && typeof e === "object" && Object.prototype.hasOwnProperty.call(e, "payload")) throw e;
+			throw hostError(e instanceof Error ? e.message : String(e));
+		}
+	};
+}
+
+/** A function taking `[...args]` from one taking its arguments spread. */
+export function unspread(f) {
+	return (args) => f(...args);
+}
+
+/** Arguments from the host, as component `state` should see them (see `express`). */
+export function expressArgs(args, state) {
+	return Array.from(args, (x) => express(x, state, false));
+}
+
+/**
+ * A value a component returned to the host, with its wrappers replaced by the owners'
+ * objects (marked escaped, so unloading the component doesn't dispose them).
+ */
+export function canonicalDeep(v) {
+	if (v === null || typeof v !== "object") return v;
+	const real = REAL.get(v);
+	if (real !== undefined) {
+		ESCAPED.add(v);
+		return real;
+	}
+	if (Array.isArray(v)) return v.map(canonicalDeep);
+	if (ArrayBuffer.isView(v)) return v;
+	if (isPlainObject(v)) {
+		const out = {};
+		for (const [k, x] of Object.entries(v)) out[k] = canonicalDeep(x);
+		return out;
+	}
+	return v;
 }

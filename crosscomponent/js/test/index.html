@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>crosscomponent JS SDK tests</title>
+<pre id="out">running…</pre>
+<script type="module">
+	import { runTests } from "./tests.js";
+	const out = document.getElementById("out");
+	try {
+		window.testReport = out.textContent = await runTests();
+	} catch (e) {
+		window.testReport = out.textContent = `FAIL harness: ${e?.stack ?? e}`;
+	}
+</script>

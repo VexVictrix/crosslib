@@ -1,0 +1,27 @@
+# The JavaScript SDK: crosscomponent's browser backend compiled to wasm with wasm-bindgen,
+# published as the npm package `crosscomponent` (package.json, index.js). Its own
+# workspace, like web-test. Build with ./build.sh, test with `node test/run.mjs`.
+[package]
+name = "crosscomponent-js"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# No typed bindings in JS: skip the bindgen! macro.
+crosscomponent = { path = "..", default-features = false }
+# Serializes operations: JS can start a call while another is still running.
+async-lock = "3"
+js-sys = "0.3"
+# Must match the wasm-bindgen CLI version used by build.sh.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+
+[profile.release]
+opt-level = "s"
+
+[workspace]

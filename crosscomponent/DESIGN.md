@@ -9,8 +9,8 @@ runtime, with one Rust API natively and in the browser. Components are **untrust
 | Native | not `wasm32-unknown-unknown` | working: wasmtime + wasmtime-wasi |
 | Web | `wasm32-unknown-unknown` | working: jco's transpiler compiled into the host + preview2-shim |
 
-A JavaScript SDK for browsers without a Rust host comes after the Rust web backend, as a
-thin wrapper around it, so the linking rules live in one place.
+`js/` is the JavaScript SDK (npm package `crosscomponent`): the browser backend compiled
+with wasm-bindgen behind a JS API, so the linking rules live in one place.
 
 ## API
 
@@ -378,6 +378,40 @@ its canonical-ABI implementation and semantics instead of writing our own.
   - the cost model is "instructions in the run", not wasmtime's exact per-operator count;
   - the rewrite only happens when a limit is set, so unlimited components run unmodified.
 
+## JavaScript SDK (`js/`)
+
+- **Layers:** `src/lib.rs` (wasm-bindgen exports `RawRuntime`, `RawResourceType`,
+  `inspect`, the `set*` functions) and `index.js` / `index.d.ts`, the public API.
+  `index.js` initialises the wasm module on first use, accepts `ArrayBuffer`,
+  `Uint8Array` or `Response`, and wraps the raw classes.
+- **Values skip `Val`.** The core has browser-only entry points for the SDK:
+  - `host_func_js`: the import *is* the host's JS function, wrapped by `hostJs` so a
+    throw becomes a host error, and owned host handles passed in are released (the host
+    owns them now, as in the Rust path).
+  - `host_resource_js`: the drop callback is a JS function.
+  - `call_js`: jco values in and out. Arguments are checked against the WIT types first
+    (`from_js` in check-only mode), because jco would coerce `"x"` to `0` for a `u32`.
+    Component resources pass through `expressArgs` / `canonicalDeep`, and a `result`
+    comes back as `{tag, val}`, so throwing always means the call itself failed.
+  - `js_handles`: makes host handles from JS.
+- **Concurrency:** the runtime is behind an `async_lock::Mutex`, because JS can start an
+  operation while another runs.
+  - **Asynchronous methods** return promises (`future_to_promise`) that wait their turn.
+  - **Synchronous methods** use `try_lock` and throw `kind: "Busy"` rather than block.
+- **Errors:** JS `Error`s whose `kind` is the `Error` variant's name, plus its fields
+  (`component`, `import`, `dependents`, …).
+- **Package:** 1.8 MB packed (9.8 MB wasm). `npm pack` ships `index.js`, `index.d.ts`,
+  `dist/` and the README. `index.d.ts` is type-checked against a usage file with
+  `tsc --strict`.
+- **Tests:** `test/tests.js` drives the public API in Chromium (`node test/run.mjs`):
+  - values and host functions;
+  - linking, batches and reload;
+  - errors (including `Busy`);
+  - host resources, checked for no double drops after a forced GC;
+  - component resources;
+  - WASI and top-level functions;
+  - `inspect`.
+
 ## Typed bindings
 
 `bindgen!` (crate `crosscomponent-macro`, feature `bindgen`, on by default) reads a WIT world
@@ -465,5 +499,6 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
 5. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
    runtime, for wall-clock timeouts.
-6. JS SDK (npm) wrapping the web backend.
+6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: publishing, and worker-isolated
+   runtimes (groups of components called asynchronously).
 7. Component-model async / WASI 0.3.
