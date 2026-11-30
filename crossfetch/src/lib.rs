@@ -1,40 +1,77 @@
+//! Fetch local files and http(s) URLs as bytes, on native platforms and in the browser.
 
-mod wasm; mod native;
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-pub use wasm::crossfetch_wasm::*;
+use std::fmt;
 
-#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-pub use native::crossfetch_native::*;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[path = "web.rs"]
+mod imp;
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[path = "native.rs"]
+mod imp;
+
+/// Fetches `url` as bytes.
+///
+/// Natively, `http://` and `https://` URLs are downloaded and anything else is read
+/// from disk (an optional `file://` prefix is stripped). In the browser, `url` is passed
+/// to the global `fetch`, and relative paths resolve against the page URL, also inside
+/// Web Workers started by crossthreads.
+///
+/// The returned future is `Send` on every platform. In the browser the request itself runs
+/// on the event loop of the thread that first polls the future, so don't block that
+/// thread (e.g. with `block_on` in a worker) while waiting for it.
+pub async fn fetch(url: &str) -> Result<Vec<u8>, Error> {
+	imp::fetch(url).await
+}
+
+/// Compile-time check that `fetch` stays `Send` on every target.
+#[allow(dead_code)]
+fn fetch_is_send() {
+	fn send<T: Send>(_: &T) {}
+	send(&fetch(""));
+	send(&fetch_string(""));
+}
+
+/// Fetches `url` and decodes it as UTF-8.
+pub async fn fetch_string(url: &str) -> Result<String, Error> {
+	String::from_utf8(fetch(url).await?).map_err(|e| Error::Utf8(e.utf8_error()))
+}
 
 #[derive(Debug)]
-pub enum CrossFetchError {
-	JSError(wasm_bindgen::JsValue),
-	IOError(std::io::Error),
-	ReqwestError(reqwest::Error),
-} // end enum CrossFetchError
+pub enum Error {
+	/// Reading a local file failed.
+	Io(std::io::Error),
+	/// The server answered with a non-2xx status code.
+	Status(u16),
+	/// The request could not be completed (DNS, connection, CORS, ...).
+	Network(String),
+	/// The response was not valid UTF-8 (only from [`fetch_string`]).
+	Utf8(std::str::Utf8Error),
+}
 
-pub trait UnicodeBytes {
-	fn as_str(&self) -> Option<&str>;
-	fn to_string(&self) -> Option<String>;
-	fn to_string_cloneless(self) -> Option<String>;
-	fn to_string_from_utf16(&self) -> Option<String>;
-} // end trait Example
+impl fmt::Display for Error {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Error::Io(e) => write!(f, "io error: {e}"),
+			Error::Status(code) => write!(f, "http status {code}"),
+			Error::Network(msg) => write!(f, "network error: {msg}"),
+			Error::Utf8(e) => write!(f, "invalid utf-8: {e}"),
+		}
+	}
+}
 
-impl UnicodeBytes for Vec<u8> {
-	fn as_str(&self) -> Option<&str> { return std::str::from_utf8(self).ok(); }
-	fn to_string(&self) -> Option<String> { return String::from_utf8(self.clone()).ok(); }
-	fn to_string_cloneless(self) -> Option<String> { return String::from_utf8(self).ok(); }
-	fn to_string_from_utf16(&self) -> Option<String> {
-		if self.len() % 2 != 0 { return None; } // UTF-16 requires even number of bytes
-		let u16_vec: Vec<u16> = self
-			.chunks_exact(2) // Iterate over chunks of 2 bytes
-			.map(|chunk| {
-				// Convert each 2-byte chunk into a [u8; 2] array
-				let array: [u8; 2] = [chunk[0], chunk[1]];
-				// Interpret the 2 bytes as a u16 using native endianness
-				u16::from_ne_bytes(array)
-			}).collect();
-		return String::from_utf16(&u16_vec).ok();
-	} // end fn to_string_from_utf16
-} // end impl Example
+impl std::error::Error for Error {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Error::Io(e) => Some(e),
+			Error::Utf8(e) => Some(e),
+			_ => None,
+		}
+	}
+}
 
+impl From<std::io::Error> for Error {
+	fn from(e: std::io::Error) -> Self {
+		Error::Io(e)
+	}
+}

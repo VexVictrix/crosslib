@@ -1,43 +1,25 @@
+use crate::Error;
+use std::sync::LazyLock;
 
-#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-pub mod crossfetch_native {
-	
-	use crate::CrossFetchError;
-	use std::fs;
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
-	pub async fn fetch(url: impl Into<String>) -> Result<Vec<u8>, CrossFetchError> {
-		let url_str = url.into();
-		if url_str.len() > 4 && &url_str[0..4] == "http" { return cf_remote_adapter(url_str).await; }
-		#[cfg(target_os = "windows")]
-		if url_str.len() > 8 && &url_str[0..8] == "file:///" {
-			let path = url_str[8..].to_string();
-			return cf_local_adapter(path);
-		} if url_str.len() > 7 && &url_str[0..7] == "file://" {
-			let path = url_str[7..].to_string();
-			return cf_local_adapter(path);
-		} return cf_local_adapter(url_str);
-	} // end fn fetch
+pub async fn fetch(url: &str) -> Result<Vec<u8>, Error> {
+	if url.starts_with("http://") || url.starts_with("https://") {
+		let res = CLIENT.get(url).send().await?;
+		let status = res.status();
+		if !status.is_success() {
+			return Err(Error::Status(status.as_u16()));
+		}
+		return Ok(res.bytes().await?.into());
+	}
+	let path = url.strip_prefix("file://").unwrap_or(url);
+	#[cfg(windows)] // file:///C:/foo -> C:/foo
+	let path = path.strip_prefix('/').unwrap_or(path);
+	Ok(std::fs::read(path)?)
+}
 
-	fn cf_local_adapter(path: String) -> Result<Vec<u8>, CrossFetchError> {
-		let receiver: Result<Vec<u8>, std::io::Error> = cf_local(path);
-		if receiver.is_err() {
-			return Err(CrossFetchError::IOError(receiver.err().unwrap()));
-		} else { return Ok(receiver.unwrap()); }
-	} // end fn local
-
-	fn cf_local(path: String) -> Result<Vec<u8>, std::io::Error> { return fs::read(path); }
-
-	async fn cf_remote_adapter(url: String) -> Result<Vec<u8>, CrossFetchError> {
-		let receiver: Result<Vec<u8>, reqwest::Error> = cf_remote(url).await;
-		if receiver.is_err() {
-			return Err(CrossFetchError::ReqwestError(receiver.err().unwrap()));
-		} else { return Ok(receiver.unwrap()); }
-	} // end fn remote
-
-	async fn cf_remote(url: String) -> Result<Vec<u8>, reqwest::Error> {
-		let response = reqwest::get(url).await?;
-		let bytes = response.bytes().await?;
-		return Ok(bytes.to_vec());
-	} // end fn fetch_remote
-
-} // end mod crossfetch_native
+impl From<reqwest::Error> for Error {
+	fn from(e: reqwest::Error) -> Self {
+		Error::Network(e.to_string())
+	}
+}

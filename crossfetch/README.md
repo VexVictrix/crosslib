@@ -1,13 +1,18 @@
-
 # CrossFetch
-CrossFetch is a library for fetching files on both native and WebAssembly platforms.
-Files can be relative local paths or http/https urls, both work on either platform.
-Files are loaded into an array of bytes. Use the .to_string() or .as_str() method on
-a Vec&lt;u8&gt; to convert it into a unicode string.
+CrossFetch fetches files as bytes on both native and WebAssembly platforms.
 
-## Features:
-- [x] Fetch local files as bytes (inc. WASM)
-- [x] Fetch remote http and https files as bytes
-- [x] Easy conversion to strings
-- [x] Fetch files using file:// URLs
+```rust
+let bytes: Vec<u8> = crossfetch::fetch("assets/level1.bin").await?;
+let text: String = crossfetch::fetch_string("https://example.com/data.json").await?;
+```
 
+| Input                    | Native                 | Browser                         |
+|--------------------------|------------------------|---------------------------------|
+| `http://`, `https://`    | downloaded (reqwest)   | global `fetch`                  |
+| relative path            | read from disk         | resolved against the page URL (also in crossthreads workers) |
+| `file://` URL            | read from disk         | not supported by browsers       |
+
+Non-2xx responses are returned as `Error::Status(code)`. Works in web workers as well as pages,
+and the returned futures are `Send` everywhere, so they can run on a crossthreads pool. In the
+browser the request runs on the event loop of the thread that first polls the future.
+Native HTTP requires a Tokio runtime (reqwest).
