@@ -34,3 +34,7 @@ world consumer {
 world spin {
   export app;
 }
+
+world hog {
+  export app;
+}

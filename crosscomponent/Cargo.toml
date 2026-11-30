@@ -7,6 +7,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+# Rewriting core modules to enforce limits on engines without them (browsers).
+wasm-encoder = { version = "0.263", default-features = false, features = ["std", "wasmparser"] }
+wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features"] }
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 wasmtime = "51"
@@ -24,3 +27,4 @@ wasm-bindgen-futures = "0.4"
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
 futures-lite = "2.6.1"
+wat = "1"

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 /// Fixture name -> component bytes (see fixtures/).
 pub type Fixtures = HashMap<&'static str, Vec<u8>>;
-pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin"];
+pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog"];
 
 macro_rules! ensure {
 	($cond:expr, $($msg:tt)+) => {
@@ -123,27 +123,41 @@ pub async fn wrong_argument_types(f: &Fixtures) -> Result {
 	Ok(())
 }
 
-/// Native only: browsers can't interrupt a running guest yet.
 pub async fn fuel_stops_runaway_guest(f: &Fixtures) -> Result {
 	let mut rt = Runtime::new(Config { fuel: Some(10_000_000), ..Config::default() }).unwrap();
 	let id = ok!(rt.load("spin", &f["spin"]).await);
 	let err = rt.call(id, "test:fixtures/app", "run", &[]).await.err();
 	ensure!(matches!(err, Some(Error::OutOfFuel)), "{err:?}");
+
+	// Fuel is per call: a component under a budget keeps working across many calls.
+	let mut rt = runtime(true);
+	let budget = Config { fuel: Some(2_000_000), ..capture() };
+	ok!(rt.load_with("provider", &f["provider"], budget.clone()).await);
+	let c = ok!(rt.load_with("consumer", &f["consumer"], budget).await);
+	for _ in 0..20 {
+		ok!(rt.call(c, "test:fixtures/app", "run", &[]).await);
+	}
+	Ok(())
+}
+
+pub async fn memory_limit(f: &Fixtures) -> Result {
+	let mut rt = Runtime::new(Config { max_memory: Some(16 << 20), ..Config::default() }).unwrap();
+	let id = ok!(rt.load("hog", &f["hog"]).await);
+	let r = rt.call(id, "test:fixtures/app", "run", &[]).await;
+	ensure!(matches!(r, Err(Error::Trap(_))), "{r:?}");
 	Ok(())
 }
 
 /// Runs every scenario that works on the current target.
 pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
-	let mut out = vec![
+	vec![
 		("wasi_command", wasi_command(f).await),
 		("host_interface_and_values", host_interface_and_values(f).await),
 		("components_link_and_unload", components_link_and_unload(f).await),
 		("unresolved_import", unresolved_import(f).await),
 		("host_errors_propagate", host_errors_propagate(f).await),
 		("wrong_argument_types", wrong_argument_types(f).await),
-	];
-	if !cfg!(target_family = "wasm") {
-		out.push(("fuel_stops_runaway_guest", fuel_stops_runaway_guest(f).await));
-	}
-	out
+		("fuel_stops_runaway_guest", fuel_stops_runaway_guest(f).await),
+		("memory_limit", memory_limit(f).await),
+	]
 }

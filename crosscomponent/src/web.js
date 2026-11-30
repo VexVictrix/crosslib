@@ -15,8 +15,11 @@ export async function importUrl(url) {
 	return await import(url);
 }
 
-/** Instantiates a transpiled component. `files` maps core module names to their bytes. */
-export async function instantiate(module, files, imports) {
+/**
+ * Instantiates a transpiled component. `files` maps core module names to their bytes.
+ * Metered core modules export a fuel global, collected in `state.fuelGlobals`.
+ */
+export async function instantiate(module, files, imports, state) {
 	const cache = new Map();
 	const getCoreModule = (name) => {
 		if (!cache.has(name)) {
@@ -26,7 +29,27 @@ export async function instantiate(module, files, imports) {
 		}
 		return cache.get(name);
 	};
-	return await module.instantiate(getCoreModule, imports);
+	const instantiateCore = async (m, imp) => {
+		const instance = await WebAssembly.instantiate(m, imp);
+		const fuel = instance.exports["crosscomponent:fuel"];
+		if (fuel) state.fuelGlobals.push(fuel);
+		return instance;
+	};
+	try {
+		return await module.instantiate(getCoreModule, imports, instantiateCore);
+	} catch (e) {
+		markFuel(state, e);
+		throw e;
+	}
+}
+
+/** Marks `e` as caused by running out of fuel if one of `state`'s modules has none left. */
+function markFuel(state, e) {
+	if (e && typeof e === "object" && state.fuelGlobals.some((g) => g.value < 0n)) {
+		try {
+			e.crosscomponentOutOfFuel = true;
+		} catch {}
+	}
 }
 
 function stream(mode, sink, log) {
@@ -135,7 +158,7 @@ export function guardInterface(iface, state) {
 	return out;
 }
 
-/** Calls `f(...args)` while marking `state` busy. */
+/** Calls `f(...args)` while marking `state` busy, with its fuel refilled. */
 export function callGuarded(state, f, args) {
 	if (state.busy) {
 		const err = new Error(`reentrant call into ${state.name}`);
@@ -143,8 +166,14 @@ export function callGuarded(state, f, args) {
 		throw err;
 	}
 	state.busy = true;
+	if (state.fuel !== null) {
+		for (const g of state.fuelGlobals) g.value = state.fuel;
+	}
 	try {
 		return f(...args);
+	} catch (e) {
+		markFuel(state, e);
+		throw e;
 	} finally {
 		state.busy = false;
 	}
@@ -154,6 +183,7 @@ export function callGuarded(state, f, args) {
 export function classifyError(e) {
 	if (e && typeof e === "object") {
 		if (Object.prototype.hasOwnProperty.call(e, "payload")) return { kind: "component", payload: e.payload };
+		if (e.crosscomponentOutOfFuel) return { kind: "fuel" };
 		if (e.crosscomponentHost) return { kind: "host" };
 		if (e.crosscomponentReentrant) return { kind: "reentrant", message: e.crosscomponentReentrant };
 		if (e.exitError) return { kind: "exit", code: e.code };

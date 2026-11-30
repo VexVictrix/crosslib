@@ -137,14 +137,27 @@ its canonical-ABI implementation and semantics instead of writing our own.
 
   Clocks and random are the shim's shared ones.
 - **Unloading** drops the instance, its closures and its JS objects; the GC frees them.
-- **Not enforced yet:** `fuel` and `max_memory`. The browser can't interrupt wasm. Because
-  we hold each core module's bytes before instantiating, two fixes are possible later:
-  - **memory:** rewrite the memory section's maximum;
-  - **fuel:** inject metering into the core module (a counter decremented per block that
-    traps at zero).
+- **Limits** (`limits.rs`). Browsers can't interrupt wasm or count instructions, so each
+  core module is rewritten before it's compiled, using wasmparser and wasm-encoder's
+  `Reencode`:
+  - **Memory:** each memory the module defines has its maximum lowered to `max_memory`,
+    so `memory.grow` past it returns -1, as under wasmtime's limiter. A module whose
+    minimum is already over the limit fails to load.
+  - **Fuel:** a mutable `i64` global is appended, initialised to the budget and exported as
+    `crosscomponent:fuel`. At the start of every straight-line run of instructions the
+    run's length is subtracted, and the module hits `unreachable` once the global goes
+    negative. A run ends at any block, loop, if/else, branch, call or return, so every
+    loop iteration and every call is charged.
 
-  For now, the robust answer to a runaway mod in the browser is a runtime in a worker that
-  can be terminated.
+  A custom `instantiateCore` collects each module's fuel global. `callGuarded` refills
+  them before every call into the component, including calls from other components, so
+  the budget is per call, as natively. When a trap leaves a global negative, the error
+  is tagged and becomes `Error::OutOfFuel`.
+
+  Differences from native:
+  - fuel is counted per core module rather than per store;
+  - the cost model is "instructions in the run", not wasmtime's exact per-operator count;
+  - the rewrite only happens when a limit is set, so unlimited components run unmodified.
 
 ## Tests
 
@@ -157,8 +170,8 @@ web-test/build.sh
 node web-test/run.mjs
 ```
 
-`build.sh` builds the fixtures, runs wasm-bindgen 0.2.130 and vendors the shim. The fuel
-scenario is native-only.
+`build.sh` builds the fixtures, runs wasm-bindgen 0.2.130 and vendors the shim. Every
+scenario runs on both backends.
 
 ## Constraints that shape it
 
@@ -178,6 +191,7 @@ scenario is native-only.
    and caching transpiled output.
 3. Resources across components: one handle table per runtime, mediated by the host.
    Typed bindings over `Val` (a `bindgen!`-style macro from WIT).
-4. Browser limits (metering and memory rewriting), and an optional worker-isolated runtime.
+4. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
+   runtime, for wall-clock timeouts.
 5. JS SDK (npm) wrapping the web backend.
 6. Component-model async / WASI 0.3.

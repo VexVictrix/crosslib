@@ -26,7 +26,8 @@ rt.unload_with_dependents(core)?;                   // removes `mod` too
 Natively this runs on wasmtime. In the browser, components are transpiled in-process with
 jco's Rust core and WASI comes from `@bytecodealliance/preview2-shim` (point
 `crosscomponent::set_wasi_shim_url` at a self-hosted copy for offline use). Fuel and memory
-limits are native-only for now. See [DESIGN.md](DESIGN.md) for the linking rules, the
+limits work on both: natively via wasmtime, in browsers by rewriting each component's core
+modules before they're compiled. See [DESIGN.md](DESIGN.md) for the linking rules, the
 sandbox and what isn't supported yet.
 
 Tests build the guest components in `fixtures/` and need `rustup target add wasm32-wasip2`.

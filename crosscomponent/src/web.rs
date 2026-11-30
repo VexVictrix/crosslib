@@ -3,7 +3,10 @@
 //! converted between `Val` and jco's JavaScript conventions using the component's WIT,
 //! decoded with wit-parser. See DESIGN.md.
 
-use crate::{ComponentId, Config, Error, HostFn, InterfaceName, Output, Val};
+use crate::{
+	ComponentId, Config, Error, HostFn, InterfaceName, Output, Val,
+	limits::{self, Limits},
+};
 use heck::ToLowerCamelCase;
 use js_component_bindgen::{InstantiationMode, TranspileOpts, transpile};
 use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
@@ -25,7 +28,7 @@ extern "C" {
 	#[wasm_bindgen(js_name = importUrl, catch)]
 	async fn import_url(url: &str) -> Result<JsValue, JsValue>;
 	#[wasm_bindgen(catch)]
-	async fn instantiate(module: &JsValue, files: &Map, imports: &Object) -> Result<JsValue, JsValue>;
+	async fn instantiate(module: &JsValue, files: &Map, imports: &Object, state: &Object) -> Result<JsValue, JsValue>;
 	#[wasm_bindgen(js_name = wasiImports)]
 	fn wasi_imports(
 		shim: &JsValue,
@@ -200,17 +203,23 @@ impl Runtime {
 			.ok_or_else(|| Error::Invalid(format!("{name}: transpiling produced no JavaScript")))?;
 		let source = String::from_utf8_lossy(&js.1);
 		let module = import_source(&source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
+		// Core modules, rewritten to enforce the fuel and memory limits (see limits.rs).
+		let limits = Limits { fuel: config.fuel, max_memory: config.max_memory };
 		let files = Map::new();
 		for (n, b) in out.files.iter().filter(|(n, _)| n.ends_with(".wasm")) {
+			let b = limits::apply(b, limits).map_err(|e| Error::Invalid(format!("{name}: {n}: {e}")))?;
 			files.set(&JsValue::from_str(n), &Uint8Array::from(b.as_slice()));
 		}
-		self.pending.borrow_mut().take();
-		let instance = instantiate(&module, &files, &imports).await.map_err(|e| self.error(name, &e))?;
-
-		let exports = types.export_interfaces().map(|(n, _)| n).collect();
 		let state = Object::new();
 		set(&state, "busy", &JsValue::FALSE);
 		set(&state, "name", &JsValue::from_str(name));
+		set(&state, "fuelGlobals", &Array::new());
+		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
+		set(&state, "fuel", &fuel);
+		self.pending.borrow_mut().take();
+		let instance = instantiate(&module, &files, &imports, &state).await.map_err(|e| self.error(name, &e))?;
+
+		let exports = types.export_interfaces().map(|(n, _)| n).collect();
 		let id = ComponentId(self.next_id);
 		self.next_id += 1;
 		self.components.insert(
@@ -285,6 +294,7 @@ impl Runtime {
 		let info = classify_error(e);
 		let text = |k| get(&info, k).as_string().unwrap_or_default();
 		match text("kind").as_str() {
+			"fuel" => Error::OutOfFuel,
 			"exit" => Error::Exit(get(&info, "code").as_f64().unwrap_or(1.0) as i32),
 			"reentrant" => Error::Reentrant(text("message")),
 			"host" => Error::Host(describe(e)),

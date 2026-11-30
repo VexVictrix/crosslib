@@ -17,6 +17,8 @@ mod backend;
 #[path = "web.rs"]
 mod backend;
 
+#[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
+mod limits;
 mod name;
 mod val;
 
@@ -61,9 +63,10 @@ pub struct Config {
 	pub stdout: Output,
 	pub stderr: Output,
 	/// Fuel granted for each call into the component, including instantiation. Roughly one
-	/// unit per wasm instruction. `None` means unlimited. Native only for now.
+	/// unit per wasm instruction. `None` means unlimited. In browsers it is enforced by
+	/// metering the component's code, per core module (see DESIGN.md).
 	pub fuel: Option<u64>,
-	/// Maximum bytes of linear memory per memory. `None` means unlimited. Native only for now.
+	/// Maximum bytes of linear memory per memory. `None` means unlimited.
 	pub max_memory: Option<usize>,
 }
 
