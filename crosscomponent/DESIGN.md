@@ -24,6 +24,11 @@ rt.load(name, &bytes).await -> Result<ComponentId>        // link + instantiate,
 rt.load_with(name, &bytes, Config).await                  // per-component sandbox
 rt.call(id, "ns:pkg/iface", "func", &[Val]).await -> Result<Vec<Val>>
 rt.run(id).await                                          // wasi:cli/run
+rt.load_all(&[(name, &bytes)]).await -> Vec<ComponentId>  // a batch, in dependency order
+rt.load_all_with(&[(name, &bytes, Config)]).await
+rt.set_provider("ns:pkg/iface", Some("name"))             // choose among exporters
+rt.reload(id, &bytes).await                               // same id; dependents re-linked
+inspect(&bytes) -> ComponentInfo                          // imports/exports, without loading
 rt.unload(id)                                             // Err(InUse) if others link to it
 rt.unload_with_dependents(id) -> Vec<ComponentId>         // dependents first
 rt.components(), rt.exports(id), rt.dependencies(id), rt.stdout(id), rt.stderr(id)
@@ -31,7 +36,7 @@ set_wasi_shim_url(url)                                    // browser: where WASI
 set_jco_runtime_url(Some(url))                            // browser: share jco's runtime (opt-in)
 bindgen!({ path: "wit", world: "w" })                     // typed bindings (below)
 Val                                                       // dynamic component-model values
-Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing granted
+Config { args, env, stdout, stderr, fuel, max_memory, allow_imports }  // default: nothing granted
 ```
 
 ## Linking rules (same on every backend)
@@ -39,19 +44,43 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
 1. A component is linked when it is loaded. Each import resolves, in order, to:
    - `wasi:*`: the runtime's sandboxed WASI;
    - a **host interface** defined with `host_func`;
-   - the **most recently loaded** component exporting a compatible interface.
+   - the component chosen with `set_provider`, by name, if any;
+   - otherwise the **most recently loaded** (highest id) component exporting a compatible
+     interface.
    
    Anything else fails the load with `UnresolvedImport`, which names the missing interface
    or function. Links are fixed at load time: loading a newer provider later doesn't
    rewire components already loaded.
 2. **Versions** are compared semver-style: `a:b/c@1.2.0` accepts `1.x`, `0.2.0` accepts
    `0.2.x`, `0.0.1` accepts only itself, and a missing version matches any version.
-3. **Unloading** follows the recorded links. `unload` refuses while dependents exist, and
+3. **Permissions.** With `Config::allow_imports`, every import must match a pattern.
+   - **Patterns:** an interface (`game:api/world`, versions as above), a package or
+     namespace (`wasi:cli/*`, `wasi:*`), a top-level function by name, or `*`.
+   - **Failure:** anything else fails the load with `Error::Denied`, before compiling.
+   - **Shared:** the check is in `lib.rs` on top of `inspect`, so it's identical on both
+     backends. `Config::allow_imports(&[..])` adds the WASI interfaces that Rust's
+     standard library imports.
+4. **Batches.** `load_all` reads each component with `inspect`. It orders the batch so
+   that a component loads after the batch member it imports from (host interfaces don't
+   count), keeping the given order where it's free.
+   - **Ambiguity:** several possible providers in the batch is `Error::Ambiguous`, unless
+     `set_provider` chose one.
+   - **Cycles:** an import cycle is `Error::Cycle`.
+   - **Failure:** if a member fails, the ones already loaded are unloaded.
+5. **Reloading.** `reload(id, bytes)` unloads the component and everything depending on
+   it, then loads them again in id order. A provider always has a lower id than its
+   dependents. The component gets the new bytes, keeps its id, name and `Config`, and the
+   dependents relink to it.
+   - **Failure:** if anything fails to load, all of them are restored from their previous
+     bytes and the error is returned.
+   - **State:** the reloaded components start over.
+   - **Memory:** the runtime keeps every loaded component's bytes for this.
+6. **Unloading** follows the recorded links. `unload` refuses while dependents exist, and
    `unload_with_dependents` removes the whole subtree. To swap out a mod, unload it with
    its dependents, then load the new version followed by the dependents again.
-4. **Reentrancy:** a call chain may not re-enter a component that is already on the
+7. **Reentrancy:** a call chain may not re-enter a component that is already on the
    stack (A → B → A). That's `Error::Reentrant`, not a deadlock.
-5. **Resources** exported by a component can be used by any component linked to it:
+8. **Resources** exported by a component can be used by any component linked to it:
    - constructors, methods and statics;
    - `own` and `borrow` handles, including inside records, lists, options and results;
    - passing through components that don't own them (a relay).
@@ -59,12 +88,12 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
    A resource lives in its owner. Everyone else holds a stand-in, and dropping the last
    stand-in runs the owner's destructor. When a component is unloaded, the resources it
    still holds are dropped in their owners.
-6. **Top-level functions.** Functions a world imports directly (`import log: func(..)`)
+9. **Top-level functions.** Functions a world imports directly (`import log: func(..)`)
    come from the host's `""` interface: `rt.host_func("", "log", ..)`. Functions it
    exports directly are called with `rt.call(id, "", "run", ..)`. Typed bindings put
    them in a root `Host` trait / `Exports`. Top-level imports are only linked to the host,
    never to another component's top-level exports.
-7. **Host resources.** `host_resource` defines a resource type in a host interface.
+10. **Host resources.** `host_resource` defines a resource type in a host interface.
    - **Handles:** `Val::Resource` values carrying a `u32` rep that the host chooses
      (an id, or an index into its own table).
    - **Functions:** ordinary `host_func`s under their WIT names, `[constructor]entity`,
@@ -77,7 +106,7 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
    - **Between components:** host handles pass between components as-is, because the type
      is the same everywhere.
    - **`Runtime::call`:** host handles can be passed in and returned.
-8. **Component resources held by the host.** A `Runtime::call` result can be a
+11. **Component resources held by the host.** A `Runtime::call` result can be a
    component-defined resource: a `Val::Resource` the host now owns, with a
    `ResourceType` for that type and a `rep` the runtime assigned.
    - **Calls:** `Runtime::call` also calls a resource's functions by their WIT names
@@ -90,7 +119,7 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
      when the last clone goes.
    - **`Val` is not `Send`** on any target, because in the browser a handle holds a JS
      object.
-9. **Not yet supported:**
+12. **Not yet supported:**
    - component-defined resources in host functions' parameters or results (a host
      interface can only name them by `use`-ing a component's interface);
    - a component passing *its own* resources to a component it imports (that component

@@ -325,8 +325,9 @@ impl Runtime {
 		bytes: &[u8],
 		config: Config,
 		host: &HostDefs,
+		fixed_id: Option<ComponentId>,
 	) -> Result<ComponentId, Error> {
-		let id = ComponentId(self.next_id);
+		let id = fixed_id.unwrap_or(ComponentId(self.next_id));
 		let component = self.compile(name, bytes)?;
 		let ty = component.component_type();
 
@@ -387,7 +388,8 @@ impl Runtime {
 				.components
 				.iter()
 				.rev()
-				.find(|(_, c)| c.exports.iter().any(|e| wanted.accepts(e)))
+				.filter(|(_, c)| c.exports.iter().any(|e| wanted.accepts(e)))
+				.find(|(_, c)| host.provider(&wanted).is_none_or(|p| p == c.name))
 				.ok_or_else(unresolved)?;
 			let export_name = provider.exports.iter().find(|e| wanted.accepts(e)).unwrap().to_string();
 			let mut li = linker.instance(import).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -456,7 +458,9 @@ impl Runtime {
 			.map(|(n, _)| InterfaceName::parse(n))
 			.collect::<Result<_, _>>()?;
 
-		self.next_id += 1;
+		if fixed_id.is_none() {
+			self.next_id += 1;
+		}
 		let slot = Arc::new(Mutex::new(Slot { name: name.to_string(), store, instance, fuel: config.fuel }));
 		self.components.insert(id, Loaded { name: name.to_string(), slot, exports, deps, stdout, stderr });
 		Ok(id)

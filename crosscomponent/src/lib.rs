@@ -21,10 +21,12 @@ mod backend;
 mod jsfix;
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
 mod limits;
+mod inspect;
 mod name;
 pub mod typed;
 mod val;
 
+pub use inspect::{ComponentInfo, inspect};
 pub use name::InterfaceName;
 pub use val::{Resource, ResourceType, Val};
 
@@ -77,6 +79,8 @@ pub(crate) struct HostDefs {
 	funcs: BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
 	/// Shared with [`typed::Cx`], so typed handles can find their resource types.
 	resources: typed::ResourceMap,
+	/// Interface -> the name of the component that should provide it (`set_provider`).
+	providers: BTreeMap<InterfaceName, String>,
 }
 
 /// One host interface, as seen by an importing component.
@@ -91,6 +95,11 @@ impl HostDefs {
 		let funcs = self.funcs.iter().find(|(n, _)| wanted.accepts(n)).map(|(_, f)| f);
 		let resources = self.resources.read().unwrap().iter().find(|(n, _)| wanted.accepts(n)).map(|(_, r)| r.clone());
 		(funcs.is_some() || resources.is_some()).then_some(HostInterface { funcs, resources })
+	}
+
+	/// The name of the component chosen to provide `wanted`, if one was.
+	pub(crate) fn provider(&self, wanted: &InterfaceName) -> Option<&str> {
+		self.providers.iter().find(|(n, _)| wanted.accepts(n) || n.accepts(wanted)).map(|(_, p)| p.as_str())
 	}
 }
 
@@ -132,6 +141,17 @@ pub struct Config {
 	pub fuel: Option<u64>,
 	/// Maximum bytes of linear memory per memory. `None` means unlimited.
 	pub max_memory: Option<usize>,
+	/// What the component may import. `None` allows everything. Otherwise each import must
+	/// match a pattern, or loading fails with [`Error::Denied`]:
+	///
+	/// - `"game:api/world"` an interface (any version; `@1.2.0` allows compatible ones),
+	/// - `"wasi:cli/*"` every interface of a package, `"wasi:*"` of a namespace,
+	/// - `"log"` a function imported at the top level, `"*"` anything.
+	///
+	/// WASI interfaces count too, and Rust's standard library imports several
+	/// (`wasi:cli/*`, `wasi:io/*`, `wasi:clocks/*`, ...). [`Config::allow_imports`] has the
+	/// usual set.
+	pub allow_imports: Option<Vec<String>>,
 }
 
 impl Default for Config {
@@ -143,7 +163,38 @@ impl Default for Config {
 			stderr: Output::Discard,
 			fuel: None,
 			max_memory: Some(64 << 20),
+			allow_imports: None,
 		}
+	}
+}
+
+impl Config {
+	/// The WASI interfaces a typical component built with Rust's standard library imports
+	/// (`wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random`, `wasi:filesystem`), plus
+	/// `extra`. No sockets or HTTP.
+	pub fn allow_imports(extra: &[&str]) -> Option<Vec<String>> {
+		let wasi = ["wasi:cli/*", "wasi:io/*", "wasi:clocks/*", "wasi:random/*", "wasi:filesystem/*"];
+		Some(wasi.iter().chain(extra).map(|s| s.to_string()).collect())
+	}
+
+	/// Checks a component's imports against [`allow_imports`](Self::allow_imports).
+	fn check_imports(&self, name: &str, info: &ComponentInfo) -> Result<(), Error> {
+		let Some(allowed) = &self.allow_imports else { return Ok(()) };
+		let interface_ok = |i: &InterfaceName| {
+			allowed.iter().any(|p| match p.strip_suffix('*') {
+				Some("") => true,
+				Some(prefix) => i.base.starts_with(prefix),
+				None => InterfaceName::parse(p).is_ok_and(|p| p.base.contains(':') && p.accepts(i)),
+			})
+		};
+		if let Some(i) = info.imports.iter().find(|i| !interface_ok(i)) {
+			return Err(Error::Denied { component: name.to_string(), import: i.to_string() });
+		}
+		let func_ok = |f: &String| allowed.iter().any(|p| p == "*" || p == f);
+		if let Some(f) = info.import_funcs.iter().find(|f| !func_ok(f)) {
+			return Err(Error::Denied { component: name.to_string(), import: f.clone() });
+		}
+		Ok(())
 	}
 }
 
@@ -153,13 +204,27 @@ impl Default for Config {
 pub struct Runtime {
 	inner: backend::Runtime,
 	host: HostDefs,
+	/// What each component was loaded from, for [`reload`](Runtime::reload).
+	sources: BTreeMap<ComponentId, Source>,
 	_not_send: PhantomData<*const ()>,
+}
+
+#[derive(Clone)]
+struct Source {
+	name: String,
+	bytes: Arc<[u8]>,
+	config: Config,
 }
 
 impl Runtime {
 	/// Creates a runtime. `config` is used by [`load`](Self::load).
 	pub fn new(config: Config) -> Result<Self, Error> {
-		Ok(Self { inner: backend::Runtime::new(config)?, host: HostDefs::default(), _not_send: PhantomData })
+		Ok(Self {
+			inner: backend::Runtime::new(config)?,
+			host: HostDefs::default(),
+			sources: BTreeMap::new(),
+			_not_send: PhantomData,
+		})
 	}
 
 	/// Defines function `func` of host interface `interface` (`ns:pkg/iface@version`).
@@ -211,7 +276,142 @@ impl Runtime {
 
 	/// Like [`load`](Self::load), with this component's own [`Config`].
 	pub async fn load_with(&mut self, name: &str, bytes: &[u8], config: Config) -> Result<ComponentId, Error> {
-		self.inner.load(name, bytes, config, &self.host).await
+		self.load_source(Source { name: name.to_string(), bytes: bytes.into(), config }, None).await
+	}
+
+	async fn load_source(&mut self, source: Source, id: Option<ComponentId>) -> Result<ComponentId, Error> {
+		let Source { name, bytes, config } = &source;
+		if config.allow_imports.is_some() {
+			config.check_imports(name, &inspect(bytes).map_err(|e| prefix(name, e))?)?;
+		}
+		let id = self.inner.load(name, bytes, config.clone(), &self.host, id).await?;
+		self.sources.insert(id, source);
+		Ok(id)
+	}
+
+	/// Loads several components, each after the ones it imports from, with the runtime's
+	/// [`Config`]. Returns their ids in the order given. If one fails, the ones loaded so far
+	/// are unloaded again. See [`load_all_with`](Self::load_all_with).
+	pub async fn load_all(&mut self, components: &[(&str, &[u8])]) -> Result<Vec<ComponentId>, Error> {
+		let config = self.inner.config().clone();
+		let with: Vec<_> = components.iter().map(|&(n, b)| (n, b, config.clone())).collect();
+		self.load_all_with(&with).await
+	}
+
+	/// Like [`load_all`](Self::load_all), with a [`Config`] per component.
+	///
+	/// A component is loaded after the one in the batch that exports an interface it
+	/// imports, unless the host provides that interface. If several in the batch export it,
+	/// choose one with [`set_provider`](Self::set_provider), or it is [`Error::Ambiguous`].
+	/// Import cycles are [`Error::Cycle`].
+	pub async fn load_all_with(&mut self, components: &[(&str, &[u8], Config)]) -> Result<Vec<ComponentId>, Error> {
+		let infos = components
+			.iter()
+			.map(|(name, bytes, _)| inspect(bytes).map_err(|e| prefix(name, e)))
+			.collect::<Result<Vec<_>, _>>()?;
+		// deps[i]: the batch members component i must be loaded after.
+		let mut deps: Vec<Vec<usize>> = vec![Vec::new(); components.len()];
+		for (i, info) in infos.iter().enumerate() {
+			for wanted in info.requires() {
+				if self.host.interface(wanted).is_some() {
+					continue;
+				}
+				let mut candidates: Vec<usize> = (0..components.len())
+					.filter(|&j| j != i && infos[j].exports.iter().any(|e| wanted.accepts(e)))
+					.collect();
+				if let Some(p) = self.host.provider(wanted) {
+					candidates.retain(|&j| components[j].0 == p);
+				}
+				match candidates.as_slice() {
+					[] => {}
+					[j] => deps[i].push(*j),
+					_ => {
+						return Err(Error::Ambiguous {
+							interface: wanted.to_string(),
+							providers: candidates.iter().map(|&j| components[j].0.to_string()).collect(),
+						});
+					}
+				}
+			}
+		}
+		// Topological order, keeping the given order where it is free.
+		let mut order = Vec::new();
+		let mut done = vec![false; components.len()];
+		while order.len() < components.len() {
+			let next = (0..components.len()).find(|&i| !done[i] && deps[i].iter().all(|&d| done[d]));
+			let Some(i) = next else {
+				let stuck = (0..components.len()).filter(|&i| !done[i]).map(|i| components[i].0.to_string()).collect();
+				return Err(Error::Cycle(stuck));
+			};
+			done[i] = true;
+			order.push(i);
+		}
+		let mut ids = vec![None; components.len()];
+		for &i in &order {
+			let (name, bytes, config) = &components[i];
+			match self.load_with(name, bytes, config.clone()).await {
+				Ok(id) => ids[i] = Some(id),
+				Err(e) => {
+					for &j in order.iter().rev() {
+						if let Some(id) = ids[j] {
+							let _ = self.unload_one(id);
+						}
+					}
+					return Err(e);
+				}
+			}
+		}
+		Ok(ids.into_iter().map(|id| id.unwrap()).collect())
+	}
+
+	/// Makes the component named `provider` provide `interface` to components loaded
+	/// afterwards (and in [`load_all`](Self::load_all)), when several export it. `None`
+	/// goes back to the default: the most recently loaded. Host interfaces still come first.
+	pub fn set_provider(&mut self, interface: &str, provider: Option<&str>) -> Result<(), Error> {
+		let name = InterfaceName::parse(interface)?;
+		match provider {
+			Some(p) => self.host.providers.insert(name, p.to_string()),
+			None => self.host.providers.remove(&name),
+		};
+		Ok(())
+	}
+
+	/// Replaces component `id` with `bytes`, keeping its id, name and [`Config`]. The
+	/// components that depend on it are loaded again too, so they link to the new version
+	/// (their state starts over). If anything fails to load, everything goes back to how it
+	/// was and the error is returned.
+	pub async fn reload(&mut self, id: ComponentId, bytes: &[u8]) -> Result<(), Error> {
+		let old = self.sources.get(&id).cloned().ok_or(Error::NoSuchComponent(id))?;
+		let mut affected = Vec::new();
+		self.collect_dependents(id, &mut affected)?;
+		let saved: Vec<(ComponentId, Source)> = affected.iter().map(|c| (*c, self.sources[c].clone())).collect();
+		for &c in &affected {
+			self.unload_one(c)?;
+		}
+		// Load in id order: a component's providers were loaded before it, so have lower ids.
+		let mut order = saved.clone();
+		order.sort_by_key(|(c, _)| *c);
+		let new = Source { bytes: bytes.into(), ..old };
+		let mut loaded = Vec::new();
+		let mut failure = None;
+		for (c, source) in &order {
+			let source = if *c == id { new.clone() } else { source.clone() };
+			match self.load_source(source, Some(*c)).await {
+				Ok(_) => loaded.push(*c),
+				Err(e) => {
+					failure = Some(e);
+					break;
+				}
+			}
+		}
+		let Some(e) = failure else { return Ok(()) };
+		for c in loaded.into_iter().rev() {
+			let _ = self.unload_one(c);
+		}
+		for (c, source) in order {
+			let _ = self.load_source(source, Some(c)).await;
+		}
+		Err(e)
 	}
 
 	/// Calls `func` of the interface `interface` exported by component `id`. `interface`
@@ -241,7 +441,13 @@ impl Runtime {
 		if !dependents.is_empty() {
 			return Err(Error::InUse { id, dependents });
 		}
-		self.inner.unload(id)
+		self.unload_one(id)
+	}
+
+	fn unload_one(&mut self, id: ComponentId) -> Result<(), Error> {
+		self.inner.unload(id)?;
+		self.sources.remove(&id);
+		Ok(())
 	}
 
 	/// Unloads component `id` and everything linked to it, directly or not. Returns the ids
@@ -250,7 +456,7 @@ impl Runtime {
 		let mut order = Vec::new();
 		self.collect_dependents(id, &mut order)?;
 		for &c in &order {
-			self.inner.unload(c)?;
+			self.unload_one(c)?;
 		}
 		Ok(order)
 	}
@@ -348,6 +554,14 @@ pub fn set_jco_runtime_url(url: Option<&str>) {
 	let _ = url;
 }
 
+/// Adds the component's name to an `Invalid` error.
+fn prefix(name: &str, e: Error) -> Error {
+	match e {
+		Error::Invalid(m) => Error::Invalid(format!("{name}: {m}")),
+		e => e,
+	}
+}
+
 /// Why a runtime operation failed.
 #[derive(Debug)]
 pub enum Error {
@@ -355,6 +569,12 @@ pub enum Error {
 	Invalid(String),
 	/// An import of `component` that nothing provides.
 	UnresolvedImport { component: String, import: String },
+	/// An import of `component` that its [`Config::allow_imports`] doesn't allow.
+	Denied { component: String, import: String },
+	/// Several components in a [`Runtime::load_all`] batch export `interface`.
+	Ambiguous { interface: String, providers: Vec<String> },
+	/// These components of a [`Runtime::load_all`] batch import from each other.
+	Cycle(Vec<String>),
 	/// A feature this prototype doesn't support yet (e.g. resources across components).
 	Unsupported(String),
 	/// No component with this id.
@@ -382,6 +602,9 @@ impl fmt::Display for Error {
 		match self {
 			Error::Invalid(m) => write!(f, "invalid component: {m}"),
 			Error::UnresolvedImport { component, import } => write!(f, "{component}: nothing provides import {import}"),
+			Error::Denied { component, import } => write!(f, "{component}: import {import} is not allowed"),
+			Error::Ambiguous { interface, providers } => write!(f, "{interface} is exported by several of {providers:?}"),
+			Error::Cycle(names) => write!(f, "import cycle among {names:?}"),
 			Error::Unsupported(m) => write!(f, "unsupported: {m}"),
 			Error::NoSuchComponent(id) => write!(f, "no component {id}"),
 			Error::NoSuchExport(m) => write!(f, "no such export: {m}"),

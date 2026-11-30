@@ -323,6 +323,7 @@ impl Runtime {
 		bytes: &[u8],
 		config: Config,
 		host: &HostDefs,
+		fixed_id: Option<ComponentId>,
 	) -> Result<ComponentId, Error> {
 		let types = match decode(bytes).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))? {
 			DecodedWasm::Component(resolve, world) => {
@@ -384,7 +385,8 @@ impl Runtime {
 						.components
 						.iter()
 						.rev()
-						.find(|(_, c)| c.exports.iter().any(|e| wanted.accepts(e)))
+						.filter(|(_, c)| c.exports.iter().any(|e| wanted.accepts(e)))
+				.find(|(_, c)| host.provider(&wanted).is_none_or(|p| p == c.name))
 						.ok_or_else(unresolved)?;
 					let export = provider.exports.iter().find(|e| wanted.accepts(e)).unwrap();
 					let iface_obj = provider.export_object(export);
@@ -414,8 +416,10 @@ impl Runtime {
 		for e in &exports {
 			register_classes(&get(&instance, &e.to_string()), &state);
 		}
-		let id = ComponentId(self.next_id);
-		self.next_id += 1;
+		let id = fixed_id.unwrap_or(ComponentId(self.next_id));
+		if fixed_id.is_none() {
+			self.next_id += 1;
+		}
 		self.components.insert(
 			id,
 			Loaded {

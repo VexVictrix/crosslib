@@ -50,14 +50,16 @@ scenario_tests!(
 	typed_bindings,
 	component_resources_as_vals,
 	same_component_twice,
-	top_level_functions
+	top_level_functions,
+	inspect_and_permissions,
+	load_order_and_reload
 );
 
 /// Keeps `run_all` (used by the browser tests) compiling and in sync.
 #[test]
 fn run_all_matches() {
 	let results = block_on(scenarios::run_all(fixtures()));
-	assert_eq!(results.len(), 15);
+	assert_eq!(results.len(), 17);
 	for (name, r) in results {
 		assert!(r.is_ok(), "{name}: {r:?}");
 	}

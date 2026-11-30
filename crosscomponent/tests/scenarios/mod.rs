@@ -1,7 +1,7 @@
 //! Scenarios shared by the native tests (tests/native.rs) and the browser tests (web-test/).
 //! Each returns `Err(message)` instead of panicking, so one failure doesn't abort a browser run.
 
-use crosscomponent::{Config, Error, Output, ResourceType, Runtime, Val};
+use crosscomponent::{Config, Error, Output, ResourceType, Runtime, Val, inspect};
 use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
 
@@ -516,6 +516,85 @@ pub async fn top_level_functions(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// Reading a component's imports and exports without loading it, and refusing imports
+/// its `Config::allow_imports` doesn't allow.
+pub async fn inspect_and_permissions(f: &Fixtures) -> Result {
+	let info = ok!(inspect(&f["provider"]));
+	let names = |v: &[crosscomponent::InterfaceName]| v.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+	ensure!(names(&info.exports) == ["test:fixtures/math@0.1.0"], "exports {:?}", info.exports);
+	let required: Vec<String> = info.requires().map(|i| i.to_string()).collect();
+	ensure!(required == ["test:fixtures/log@0.1.0"], "requires {required:?}");
+	ensure!(info.imports.iter().any(|i| i.base == "wasi:cli/stdout"), "wasi imports {:?}", info.imports);
+	let top = ok!(inspect(&f["toplevel"]));
+	ensure!(top.import_funcs == ["log-line", "scale"] && top.export_funcs == ["run"], "{top:?}");
+	ensure!(matches!(inspect(b"not wasm"), Err(Error::Invalid(_))), "garbage");
+
+	let mut rt = runtime(true);
+	let with = |allow: Option<Vec<String>>| Config { allow_imports: allow, ..capture() };
+	let denied = |r: std::result::Result<crosscomponent::ComponentId, Error>| match r {
+		Err(Error::Denied { import, .. }) => Some(import),
+		_ => None,
+	};
+	let r = rt.load_with("provider", &f["provider"], with(Config::allow_imports(&[]))).await;
+	ensure!(denied(r) == Some("test:fixtures/log@0.1.0".into()), "log not allowed");
+	let r = rt.load_with("provider", &f["provider"], with(Some(vec!["test:fixtures/log".into()]))).await;
+	ensure!(denied(r).is_some_and(|i| i.starts_with("wasi:")), "wasi not allowed");
+	ok!(rt.load_with("provider", &f["provider"], with(Config::allow_imports(&["test:fixtures/log"]))).await);
+	ok!(rt.load_with("provider", &f["provider"], with(Config::allow_imports(&["test:fixtures/*"]))).await);
+	ok!(rt.load_with("provider", &f["provider"], with(Some(vec!["*".into()]))).await);
+
+	rt.host_func("", "scale", |_| Ok(vec![Val::U32(0)])).unwrap();
+	rt.host_func("", "log-line", |_| Ok(vec![])).unwrap();
+	let r = rt.load_with("toplevel", &f["toplevel"], with(Config::allow_imports(&["scale"]))).await;
+	ensure!(denied(r) == Some("log-line".into()), "log-line not allowed");
+	ok!(rt.load_with("toplevel", &f["toplevel"], with(Config::allow_imports(&["scale", "log-line"]))).await);
+	Ok(())
+}
+
+/// Loading a batch in dependency order, choosing between providers, rolling back a batch
+/// that fails, and reloading a component in place (its dependents are reloaded too).
+pub async fn load_order_and_reload(f: &Fixtures) -> Result {
+	// Given in the wrong order: the consumer imports from the provider.
+	let mut rt = runtime(true);
+	let ids = ok!(rt.load_all(&[("consumer", &f["consumer"][..]), ("provider", &f["provider"][..])]).await);
+	ensure!(ok!(rt.dependencies(ids[0])) == [ids[1]], "order {ids:?}");
+	ok!(rt.call(ids[0], "test:fixtures/app", "run", &[]).await);
+
+	// Two providers of the same interface: ambiguous until one is chosen.
+	let mut rt = runtime(true);
+	let batch = [("a", &f["provider"][..]), ("b", &f["provider"][..]), ("consumer", &f["consumer"][..])];
+	let err = rt.load_all(&batch).await.err();
+	ensure!(matches!(&err, Some(Error::Ambiguous { providers, .. }) if providers == &["a", "b"]), "{err:?}");
+	ok!(rt.set_provider("test:fixtures/math", Some("b")));
+	let ids = ok!(rt.load_all(&batch).await);
+	ensure!(ok!(rt.dependencies(ids[2])) == [ids[1]], "chose b");
+
+	// A batch that fails leaves nothing behind.
+	let mut rt = runtime(true);
+	let batch = [("provider", &f["provider"][..]), ("counter-user", &f["counter_user"][..])];
+	let err = rt.load_all(&batch).await.err();
+	ensure!(matches!(err, Some(Error::UnresolvedImport { .. })) && rt.components().is_empty(), "{err:?}");
+
+	// Reloading the provider reloads its dependent, so both start over with the same ids.
+	let mut rt = runtime(false);
+	let p = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	let u = ok!(rt.load("counter-user", &f["counter_user"]).await);
+	ok!(rt.call(u, "test:fixtures/holder", "hold", &[Val::U32(3)]).await);
+	ensure!(live_count(&mut rt, p).await? == 3, "held");
+	ok!(rt.reload(p, &f["counter_provider"]).await);
+	ensure!(rt.components() == [p, u] && live_count(&mut rt, p).await? == 0, "reloaded");
+	let out = ok!(rt.call(u, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("a=2 alive=3 consumed=12 split=12 after=0")], "user after reload {out:?}");
+
+	// A version its dependent can't link to: everything goes back as it was.
+	let err = rt.reload(p, &f["provider"]).await.err();
+	ensure!(matches!(err, Some(Error::UnresolvedImport { .. })), "{err:?}");
+	ensure!(rt.components() == [p, u], "restored {:?}", rt.components());
+	let out = ok!(rt.call(u, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("a=2 alive=3 consumed=12 split=12 after=0")], "user after rollback {out:?}");
+	Ok(())
+}
+
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
 	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
 		Ok([Val::U32(n)]) => Ok(*n),
@@ -541,5 +620,7 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("component_resources_as_vals", component_resources_as_vals(f).await),
 		("same_component_twice", same_component_twice(f).await),
 		("top_level_functions", top_level_functions(f).await),
+		("inspect_and_permissions", inspect_and_permissions(f).await),
+		("load_order_and_reload", load_order_and_reload(f).await),
 	]
 }

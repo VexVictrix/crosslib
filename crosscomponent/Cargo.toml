@@ -14,6 +14,9 @@ bindgen = ["dep:crosscomponent-macro"]
 [dependencies]
 # Cache keys: the SHA-256 of a component's bytes (components are untrusted).
 sha2 = "0.10"
+# Reading a component's WIT (`inspect`, and value conversion in browsers). The same
+# version js-component-bindgen uses.
+wit-parser = { version = "0.259", default-features = false, features = ["decoding"] }
 crosscomponent-macro = { path = "macro", optional = true }
 # Rewriting core modules to enforce limits on engines without them (browsers).
 wasm-encoder = { version = "0.263", default-features = false, features = ["std", "wasmparser"] }
@@ -26,8 +29,6 @@ wasmtime-wasi = "51"
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 # The Rust core of jco: transpiles components to JavaScript + core modules in-process.
 js-component-bindgen = { version = "2.20", default-features = false, features = ["transpile-bindgen", "wit-parser-259", "external-runtime"] }
-# Same version js-component-bindgen uses, for reading a component's WIT types.
-wit-parser = { version = "0.259", default-features = false, features = ["decoding"] }
 heck = "0.5"
 js-sys = "0.3"
 wasm-bindgen = "0.2"
