@@ -41,7 +41,7 @@ use game::api::{entities, plugin};
 
 impl entities::Host for MyGame {                     // the interfaces you provide
 	fn entity_new(&self, name: String) -> Result<entities::Entity, String> { ... }
-	fn entity_drop(&self, e: entities::Entity) { ... }// a component dropped its handle
+	fn entity_drop(&self, e: entities::Entity) { ... }  // a component dropped its handle
 }
 entities::add_to_runtime(&mut rt, Arc::new(my_game))?;
 
