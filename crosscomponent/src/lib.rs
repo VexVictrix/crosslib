@@ -268,6 +268,11 @@ impl Runtime {
 	/// Defines function `func` of host interface `interface` (`ns:pkg/iface@version`).
 	/// Takes effect for components loaded afterwards. Host interfaces win over interfaces
 	/// exported by components; interfaces under `wasi:` are always the runtime's own.
+	///
+	/// A host interface can take and return resources that a component defines, by
+	/// `use`-ing the component's interface in WIT (see [`Resource`]). `Val` isn't `Send`, so
+	/// keep such resources in a `thread_local`: host functions run on the thread that
+	/// called into the runtime.
 	pub fn host_func(
 		&mut self,
 		interface: &str,
@@ -657,7 +662,7 @@ pub enum Error {
 	Ambiguous { interface: String, providers: Vec<String> },
 	/// These components of a [`Runtime::load_all`] batch import from each other.
 	Cycle(Vec<String>),
-	/// A feature this prototype doesn't support yet (e.g. resources across components).
+	/// Something the runtime doesn't support (e.g. futures and streams).
 	Unsupported(String),
 	/// No component with this id.
 	NoSuchComponent(ComponentId),

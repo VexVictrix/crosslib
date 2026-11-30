@@ -23,6 +23,9 @@ rt.host_func("game:api/world@1.0.0", "[method]entity.position", move |args| {
 	Ok(vec![Val::F32(position(id))])
 })?;
 
+// Resources a component defines are `Val::Resource`s too: a host function can take
+// them (when its interface `use`s the component's type), keep them and give them back.
+
 let core = rt.load("core", &core_bytes).await?;     // exports game:mod/math
 let mod_ = rt.load("mod", &mod_bytes).await?;       // imports game:mod/math from `core`
 let out = rt.call(mod_, "game:mod/plugin", "on-tick", &[Val::F32(0.016)]).await?;

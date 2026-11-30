@@ -67,7 +67,7 @@ extern "C" {
 	#[wasm_bindgen(js_name = hostRep)]
 	fn host_rep(o: &JsValue, key: u32, take: bool) -> JsValue;
 	#[wasm_bindgen(js_name = heldResource)]
-	fn held_resource(v: &JsValue) -> JsValue;
+	fn held_resource(v: &JsValue, escape: bool) -> JsValue;
 	#[wasm_bindgen(js_name = expressFor)]
 	fn express_for(obj: &JsValue, state: &Object, owned: bool) -> JsValue;
 	#[wasm_bindgen(js_name = disposeHeld)]
@@ -77,7 +77,7 @@ extern "C" {
 	#[wasm_bindgen(js_name = cachePut)]
 	async fn cache_put(key: &str, source: &str, imports: &Array, core: &Array);
 	#[wasm_bindgen(js_name = hostJs)]
-	fn host_js(f: &js_sys::Function, owned: &Array) -> JsValue;
+	fn host_js(f: &js_sys::Function, owned: &Array, escaping: &Array, state: &Object) -> JsValue;
 	fn unspread(f: &JsValue) -> JsValue;
 	#[wasm_bindgen(js_name = expressArgs)]
 	fn express_args(args: &Array, state: &Object) -> Array;
@@ -135,9 +135,12 @@ type HostTypes = Rc<RefCell<HashMap<u32, HostType>>>;
 struct Cx<'a> {
 	types: &'a Types,
 	hosts: &'a HashMap<u32, HostType>,
-	/// The component's state, when converting for `Runtime::call`: component-defined
-	/// resources can then move between it and the host.
+	/// The component's state: component-defined resources can then move between it and
+	/// the host.
 	component: Option<&'a Object>,
+	/// Set when converting for a host function the component calls: the borrowed handles
+	/// it is given, emptied when it returns.
+	lent: Option<&'a RefCell<Vec<HeldRef>>>,
 	/// Only checking JS values against their types (`call_js`): handles aren't taken.
 	check_only: bool,
 }
@@ -397,10 +400,17 @@ impl Runtime {
 					// interface, as `{ default: f }` (jco's convention).
 					let def = host.interface(&InterfaceName::parse("")?).ok_or_else(unresolved)?;
 					let f = match def.js_func(key) {
-						Some(js) => host_js(&js, &owned_handles(&types, func)),
+						Some(js) => host_js(&js, &owned_handles(&types, func), &escaping_params(&types, func), &state),
 						None => {
 							let f = def.func(key).ok_or_else(unresolved)?;
-							let closure = host_closure(types.clone(), func.clone(), f, self.pending.clone(), self.hosts.clone());
+							let closure = host_closure(
+								types.clone(),
+								func.clone(),
+								f,
+								self.pending.clone(),
+								self.hosts.clone(),
+								state.clone(),
+							);
 							let js = variadic(closure.as_ref()).into();
 							closures.push(closure);
 							js
@@ -417,7 +427,7 @@ impl Runtime {
 					.find(|(n, _)| n.base == base)
 					.ok_or_else(|| Error::Unsupported(format!("{name}: import {key} is not an interface")))?;
 				if let Some(def) = host.interface(&wanted) {
-					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name };
+					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name, state: &state };
 					ctx.object(iface, &self.hosts, &self.pending, &mut closures)?.into()
 				} else {
 					let (&pid, provider) = self
@@ -502,7 +512,7 @@ impl Runtime {
 		}
 		let resolve = &c.types.resolve;
 		let hosts = self.hosts.borrow();
-		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), check_only: false };
+		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: false };
 		let js_args = Array::new();
 		for (p, v) in wit.params.iter().zip(args) {
 			js_args.push(&to_js(cx, &p.ty, v)?);
@@ -538,7 +548,7 @@ impl Runtime {
 		// jco would coerce mistyped arguments ("x" for a u32 becomes 0): check them first.
 		{
 			let hosts = self.hosts.borrow();
-			let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), check_only: true };
+			let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: true };
 			for (p, a) in wit.params.iter().zip(args.iter()) {
 				from_js(cx, &p.ty, &a).map_err(|e| match e {
 					Error::Type(m) => Error::Type(format!("{interface}#{func}: argument {}: {m}", p.name)),
@@ -698,10 +708,19 @@ fn sink(out: Output, buf: &Rc<RefCell<Vec<u8>>>, sinks: &mut Vec<SinkClosure>) -
 	}
 }
 
-fn host_closure(types: Rc<Types>, func: WitFunc, f: HostFn, pending: Rc<RefCell<Option<Error>>>, hosts: HostTypes) -> JsClosure {
+/// Host function `f` as an import of the component whose state is `state`.
+fn host_closure(
+	types: Rc<Types>,
+	func: WitFunc,
+	f: HostFn,
+	pending: Rc<RefCell<Option<Error>>>,
+	hosts: HostTypes,
+	state: Object,
+) -> JsClosure {
 	Closure::new(move |args: Array| -> Result<JsValue, JsValue> {
 		let hosts = hosts.borrow();
-		let cx = &Cx { types: &types, hosts: &hosts, component: None, check_only: false };
+		let lent = RefCell::new(Vec::new());
+		let cx = &Cx { types: &types, hosts: &hosts, component: Some(&state), lent: Some(&lent), check_only: false };
 		let run = || -> Result<JsValue, Error> {
 			let vals = func
 				.params
@@ -717,7 +736,12 @@ fn host_closure(types: Rc<Types>, func: WitFunc, f: HostFn, pending: Rc<RefCell<
 				_ => Err(Error::Type(format!("host function {} returned {} values", func.name, out.len()))),
 			}
 		};
-		run().map_err(|e| {
+		let r = run();
+		// Borrowed handles only last for the call.
+		for held in lent.take() {
+			held.0.borrow_mut().take();
+		}
+		r.map_err(|e| {
 			let err = host_error(&e.to_string());
 			*pending.borrow_mut() = Some(e);
 			err
@@ -789,6 +813,8 @@ struct HostCtx<'a> {
 	def: &'a HostInterface<'a>,
 	wanted: &'a InterfaceName,
 	component: &'a str,
+	/// The importing component's state.
+	state: &'a Object,
 }
 
 impl HostCtx<'_> {
@@ -806,10 +832,10 @@ impl HostCtx<'_> {
 		closures: &mut Vec<JsClosure>,
 	) -> Result<JsValue, Error> {
 		if let Some(js) = self.def.js_func(&func.name) {
-			return Ok(host_js(&js, &owned_handles(self.types, func)));
+			return Ok(host_js(&js, &owned_handles(self.types, func), &escaping_params(self.types, func), self.state));
 		}
 		let f = self.def.func(&func.name).ok_or_else(|| self.missing(&func.name))?;
-		let closure = host_closure(self.types.clone(), func.clone(), f, pending.clone(), hosts.clone());
+		let closure = host_closure(self.types.clone(), func.clone(), f, pending.clone(), hosts.clone(), self.state.clone());
 		let js = variadic(closure.as_ref()).into();
 		closures.push(closure);
 		Ok(js)
@@ -882,6 +908,32 @@ fn owned_handles(types: &Types, func: &WitFunc) -> Array {
 		.collect()
 }
 
+/// The indices of the parameters of `func` that can hold owned handles to component-defined
+/// resources: a JS host function taking one owns the resource from then on.
+fn escaping_params(types: &Types, func: &WitFunc) -> Array {
+	fn owns(types: &Types, ty: &Type, depth: u32) -> bool {
+		let resolve = &types.resolve;
+		let any = |ts: Vec<&Type>| ts.into_iter().any(|t| owns(types, t, depth + 1));
+		let Some(k) = kind(resolve, ty) else { return false };
+		depth < 64
+			&& match k {
+				TypeDefKind::Handle(h @ Handle::Own(_)) => !types.handles.contains_key(&resource_root(resolve, h)),
+				TypeDefKind::Record(r) => any(r.fields.iter().map(|f| &f.ty).collect()),
+				TypeDefKind::Tuple(t) => any(t.types.iter().collect()),
+				TypeDefKind::Variant(v) => any(v.cases.iter().filter_map(|c| c.ty.as_ref()).collect()),
+				TypeDefKind::Option(t) | TypeDefKind::List(t) | TypeDefKind::FixedLengthList(t, _) => owns(types, t, depth + 1),
+				TypeDefKind::Result(r) => any(r.ok.iter().chain(r.err.iter()).collect()),
+				_ => false,
+			}
+	}
+	func.params
+		.iter()
+		.enumerate()
+		.filter(|(_, p)| owns(types, &p.ty, 0))
+		.map(|(i, _)| JsValue::from(i as u32))
+		.collect()
+}
+
 /// The resource type a handle refers to, following `use` aliases.
 fn resource_root(resolve: &Resolve, h: &Handle) -> TypeId {
 	let (Handle::Own(mut id) | Handle::Borrow(mut id)) = *h;
@@ -900,10 +952,10 @@ fn handle_to_js(cx: &Cx, h: &Handle, r: &Resource) -> Result<JsValue, Error> {
 	let owned = matches!(h, Handle::Own(_));
 	let Some((key, host)) = host_type(cx, h) else {
 		// A component-defined resource the host holds.
-		let state = cx.component.ok_or_else(|| Error::Unsupported("component-defined resources as host function values".into()))?;
+		let state = cx.component.ok_or_else(|| Error::Unsupported("component-defined resources here".into()))?;
 		let held = r.held.as_ref().ok_or_else(|| Error::Type(format!("expected a component's resource, got {r:?}")))?;
 		let obj = if owned { held.0.borrow_mut().take() } else { held.0.borrow().clone() };
-		let obj = obj.ok_or_else(|| Error::Type(format!("{r:?} was already given away")))?;
+		let obj = obj.ok_or_else(|| Error::Type(format!("{r:?} was given away, or was a borrow that ended")))?;
 		return Ok(express_for(&obj, state, owned));
 	};
 	if r.ty.0 != key {
@@ -920,15 +972,20 @@ fn handle_from_js(cx: &Cx, h: &Handle, js: &JsValue) -> Result<Val, Error> {
 	let owned = matches!(h, Handle::Own(_));
 	let Some((key, _)) = host_type(cx, h) else {
 		if cx.component.is_none() {
-			return Err(Error::Unsupported("component-defined resources as host function values".into()));
+			return Err(Error::Unsupported("component-defined resources here".into()));
 		}
-		if !owned {
+		if !owned && cx.lent.is_none() {
 			return Err(Error::Type("a component returned a borrowed handle".into()));
 		}
-		let held = held_resource(js);
-		let key = get(&held, "key").as_f64().ok_or_else(|| Error::Type(format!("not a component's resource: {js:?}")))?;
-		let obj = get(&held, "obj");
-		return Ok(Val::Resource(Resource::held(ResourceType(key as u32), Rc::new(Held(RefCell::new(Some(obj)))))));
+		// An owned handle leaves the component (so unloading it won't drop the resource).
+		let found = held_resource(js, owned);
+		let key = get(&found, "key").as_f64().ok_or_else(|| Error::Type(format!("not a component's resource: {js:?}")))?;
+		let held = Rc::new(Held(RefCell::new(Some(get(&found, "obj")))));
+		let r = Resource::held(ResourceType(key as u32), held.clone());
+		let Some(lent) = cx.lent.filter(|_| !owned) else { return Ok(Val::Resource(r)) };
+		// Lent to a host function for the duration of the call (see `host_closure`).
+		lent.borrow_mut().push(held);
+		return Ok(Val::Resource(r.borrow()));
 	};
 	let rep = host_rep(js, key, owned).as_f64().ok_or_else(|| Error::Type(format!("not a handle of resource type {key}")))?;
 	Ok(Val::Resource(Resource::host(ResourceType(key), rep as u32, owned)))

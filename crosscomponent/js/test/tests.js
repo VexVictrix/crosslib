@@ -142,6 +142,28 @@ const tests = {
 		eq(await live(), 0, "after consume");
 	},
 
+	async "component resources in host functions"() {
+		const rt = await Runtime.create();
+		const C = "test:fixtures/counters";
+		const R = "test:fixtures/registry";
+		const held = [];
+		let peeked;
+		rt.hostFunc(R, "deposit", (c) => held.push(c))
+			.hostFunc(R, "withdraw", () => held.pop())
+			.hostFunc(R, "peek", (c) => ((peeked = c), true));
+		const p = await rt.load("counter-provider", await wasm("counter_provider"));
+		const u = await rt.load("registry-user", await wasm("registry_user"));
+		eq(await rt.call(u, "test:fixtures/app", "run"), "held=1,2 seen=true back=Some(10)", "run");
+		eq(await rt.call(p, C, "live"), 1, "the host's counter is left");
+		eq(typeof peeked, "object", "peeked");
+		// The host's counter outlives the component that gave it.
+		rt.unload(u);
+		eq(await rt.call(p, C, "live"), 1, "after unloading the user");
+		eq(await rt.call(p, C, "[method]counter.get", [held[0]]), 6, "get");
+		eq(await rt.call(p, C, "consume", [held.pop()]), 6, "consume");
+		eq(await rt.call(p, C, "live"), 0, "after consume");
+	},
+
 	async "top-level functions and WASI"() {
 		const rt = await Runtime.create({ args: ["hello", "a", "b"], env: { GREETING: "hi" }, stdout: "capture", stderr: "capture" });
 		const h = await rt.load("hello", await wasm("hello"));

@@ -119,12 +119,26 @@ Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports }  
      when the last clone goes.
    - **`Val` is not `Send`** on any target, because in the browser a handle holds a JS
      object.
-12. **Not yet supported:**
-   - component-defined resources in host functions' parameters or results (a host
-     interface can only name them by `use`-ing a component's interface);
-   - a component passing *its own* resources to a component it imports (that component
-     can't name the type);
-   - futures and streams;
+12. **Component resources in host functions.** A host interface can name a component's
+   resource type by `use`-ing the interface that defines it
+   (`use counters.{counter}`). The importing component imports that interface too, from
+   the component that exports it, and both imports share the type.
+   - **`own` parameters:** the host now holds the resource, as for a `Runtime::call`
+     result. It outlives the component that gave it, and is dropped in its owner with
+     the last clone.
+   - **`borrow` parameters:** valid only until the host function returns. Using one
+     afterwards fails with `Error::Type`.
+   - **Results:** a held resource returned as `own` goes to the component, and the
+     host's handle is spent.
+   - **Keeping them:** host functions are `Send + Sync` and `Val` isn't `Send`, so keep
+     held resources in a `thread_local`. Host functions run on the thread that called
+     into the runtime.
+13. **Not supported:**
+   - a component passing *its own* resources to a component it imports. The importee
+     would have to import the type from the importer, which is an import cycle, so the
+     component model can't express it. Use a third component that owns the type, or the
+     host;
+   - futures and streams.
 
    WASI's own resources work, because they never leave the component's sandbox.
 
@@ -163,6 +177,14 @@ poisoned and can only be unloaded.
     `resource_drop` in the owner's store.
   - If a provider re-exports a third component's type, its `get_resource` is itself a
     proxy type. That maps back to the same key, so the type stays the same everywhere.
+- **Resources in host interfaces.** A host interface that `use`s a component's resource
+  type lists it as one of its resources, but the host doesn't define it. So `load` keeps
+  the component's view of each imported resource type and the key it was linked to
+  (`linked`), and links the `use`d type to the same key.
+  - **Arguments:** `call_host` converts with a `Conv` for the calling component. An
+    `own` takes the proxy entry into a `Held`. A `borrow` clones it into a `Held` that
+    `call_host` empties when the host function returns (`lent`).
+  - **Results:** they become proxies in the caller's store.
 - **Host resources** are also `host_dynamic(key)` types: `Keys` entries are either a
   component's type or a host type with its drop callback.
   - **Linking:** a host interface's resources are defined in the linker with a
@@ -319,6 +341,16 @@ its canonical-ABI implementation and semantics instead of writing our own.
   - **Drops:** the last `Held` going calls `R[Symbol.dispose]` through the owner's guard.
   - **Resource functions:** `invoke` calls them on jco's exported class: `new C(..)`, a
     prototype method with `this`, or a static.
+- **Component resources in host functions:** `host_closure` converts with the importing
+  component's state, so arguments arrive as wrappers and results leave through
+  `expressFor`.
+  - **`own`:** `heldResource` marks the wrapper escaped.
+  - **`borrow`:** `heldResource` leaves the wrapper alone, and the `Held` is emptied when
+    the host function returns.
+  - **JS host functions (SDK):** `hostJs` unwraps arguments to the owners' objects, as
+    `call_js` returns them. It marks them escaped in the parameters whose type can hold
+    an `own` (`escaping_params`), and expresses what the function returns for the
+    component.
 - **Patching the generated JS** (`jsfix.rs`). When a provider returns a `list` of owned
   resources, jco's glue declares the per-element `var rscN`/`var handleN` inside the
   loop. The dispose closures all capture the last element, so all but one element leaked.
@@ -495,7 +527,7 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
    pre-transpiled components.
 3. ✅ Resources across components (proxies natively, wrappers in browsers), resources
    defined by the host, and component-defined resources held by the host as `Val`s.
-   Next: component resources in host functions.
+   Component resources also work as host function parameters and results.
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
 5. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
    runtime, for wall-clock timeouts.
