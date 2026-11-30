@@ -9,10 +9,10 @@ SHIM_VERSION=0.32.0
 CM_RUNTIME_VERSION=0.0.3
 
 (cd ../fixtures && cargo build --release --target wasm32-wasip2)
-(cd ../.. && cargo build -q -p crosscomponent-pretranspile)
+(cd ../.. && cargo build -q -p crosscomponent-transpile)
 mkdir -p ../fixtures/target/pretranspiled
 for f in ../fixtures/target/wasm32-wasip2/release/*.wasm; do
-	../../target/debug/crosscomponent-pretranspile "$f" "../fixtures/target/pretranspiled/$(basename "$f")"
+	../../target/debug/crosscomponent-transpile "$f" "../fixtures/target/pretranspiled/$(basename "$f")"
 done
 
 cargo build --release --target wasm32-unknown-unknown --no-default-features

@@ -1,0 +1,24 @@
+[package]
+name = "crosscomponent-transpile"
+version = "0.1.0"
+authors = ["VexVictrix <vexvictrix@gmail.com>"]
+description = "Transpiles WebAssembly components to JavaScript for crosscomponent in browsers, at load time or ahead of time."
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/VexVictrix/crosslib"
+readme = "README.md"
+keywords = ["wasm", "component-model", "jco", "transpile", "wasi"]
+categories = ["wasm", "development-tools::build-utils"]
+
+[dependencies]
+# jco's Rust core, with the options crosscomponent's browser backend expects.
+js-component-bindgen = { version = "2.20", default-features = false, features = ["transpile-bindgen", "wit-parser-259", "external-runtime"] }
+# Reading the component's WIT and encoding it into pre-transpiled components. The same
+# version js-component-bindgen uses.
+wit-parser = { version = "0.259", default-features = false, features = ["decoding"] }
+wit-component = { version = "0.259", default-features = false }
+
+[dev-dependencies]
+# Checks that crosscomponent reads what this crate writes.
+crosscomponent = { path = ".." }
+futures-lite = "2.6.1"

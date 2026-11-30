@@ -57,8 +57,8 @@ jco's Rust core and WASI comes from `@bytecodealliance/preview2-shim` (point
 `crosscomponent::set_wasi_shim_url` at a self-hosted copy for offline use). Loading the
 same component again reuses its compiled (natively) or transpiled (browser) form; in
 browsers the transpiled form is also kept in IndexedDB for later visits. To ship a smaller
-browser build, pre-transpile components ahead of time with the `crosscomponent-pretranspile`
-crate (`pretranspile/`; library or CLI) and build crosscomponent without its `transpiler`
+browser build, pre-transpile components ahead of time with the `crosscomponent-transpile`
+crate (`transpile/`; library or CLI) and build crosscomponent without its `transpiler`
 feature: about a third of the size. Fuel and memory
 limits work on both: natively via wasmtime, in browsers by rewriting each component's core
 modules before they're compiled. See [DESIGN.md](DESIGN.md) for the linking rules, the

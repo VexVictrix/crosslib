@@ -9,7 +9,7 @@
 //!
 //! In browsers, components are transpiled to JavaScript when they're loaded (feature
 //! `transpiler`, on by default). Hosts can instead ship components pre-transpiled with the
-//! `crosscomponent-pretranspile` crate and leave the transpiler out.
+//! `crosscomponent-transpile` crate and leave the transpiler out.
 //!
 //! See `DESIGN.md` for the backends and their trade-offs.
 
@@ -21,15 +21,12 @@ mod backend;
 #[path = "web.rs"]
 mod backend;
 
-#[cfg_attr(not(all(target_family = "wasm", target_os = "unknown", feature = "transpiler")), allow(dead_code))]
-mod jsfix;
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
 mod limits;
 mod inspect;
 mod name;
 mod pretranspiled;
-#[cfg(all(target_family = "wasm", target_os = "unknown", feature = "transpiler"))]
-mod transpile;
+
 pub mod typed;
 mod val;
 

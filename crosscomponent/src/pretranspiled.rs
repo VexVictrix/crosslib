@@ -14,10 +14,11 @@ use wit_parser::{
 
 /// Starts every pre-transpiled component. A component starts with `\0asm` instead.
 const MAGIC: &[u8; 4] = b"\0ccj";
-/// Bump when the format, the transpile options or `jsfix` change.
+/// The format version read: `crosscomponent_transpile::VERSION`, which this must match.
 const VERSION: u32 = 1;
 
-/// The parts of a pre-transpiled component.
+/// The parts of a pre-transpiled component. Natively only its WIT is used (`inspect`).
+#[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
 pub(crate) struct Pretranspiled {
 	/// The name of the component's world in `wit`.
 	pub world: String,
@@ -37,30 +38,6 @@ pub(crate) fn is(bytes: &[u8]) -> bool {
 }
 
 impl Pretranspiled {
-	/// Used by crosscomponent-pretranspile.
-	#[allow(dead_code)]
-	pub fn encode(&self) -> Vec<u8> {
-		let mut out = MAGIC.to_vec();
-		out.extend(VERSION.to_le_bytes());
-		let field = |out: &mut Vec<u8>, b: &[u8]| {
-			out.extend((b.len() as u32).to_le_bytes());
-			out.extend(b);
-		};
-		field(&mut out, self.world.as_bytes());
-		field(&mut out, &self.wit);
-		field(&mut out, self.source.as_bytes());
-		out.extend((self.imports.len() as u32).to_le_bytes());
-		for i in &self.imports {
-			field(&mut out, i.as_bytes());
-		}
-		out.extend((self.core.len() as u32).to_le_bytes());
-		for (name, bytes) in &self.core {
-			field(&mut out, name.as_bytes());
-			field(&mut out, bytes);
-		}
-		out
-	}
-
 	pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
 		let bad = |what: &str| Error::Invalid(format!("pre-transpiled component: {what}"));
 		let mut r = Reader(bytes.strip_prefix(MAGIC.as_slice()).ok_or_else(|| bad("missing header"))?);
@@ -129,34 +106,5 @@ impl<'a> Reader<'a> {
 
 	fn string(&mut self) -> Option<String> {
 		String::from_utf8(self.bytes()?.to_vec()).ok()
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn round_trip_and_rejects() {
-		let p = Pretranspiled {
-			world: "root".into(),
-			wit: vec![1, 2, 3],
-			source: "export {}".into(),
-			imports: vec!["test:fixtures/log".into()],
-			core: vec![("guest.core.wasm".into(), vec![0, 97, 115, 109])],
-		};
-		let bytes = p.encode();
-		assert!(is(&bytes) && !is(b"\0asm\x0d\0\x01\0"));
-		let q = Pretranspiled::decode(&bytes).unwrap();
-		assert_eq!((q.world, q.wit, q.source, q.imports, q.core), (p.world, p.wit, p.source, p.imports, p.core));
-		for n in 0..bytes.len() {
-			assert!(Pretranspiled::decode(&bytes[..n]).is_err(), "truncated at {n}");
-		}
-		let mut extra = bytes.clone();
-		extra.push(0);
-		assert!(Pretranspiled::decode(&extra).is_err());
-		let mut newer = bytes;
-		newer[4] = 99;
-		assert!(matches!(Pretranspiled::decode(&newer), Err(Error::Invalid(m)) if m.contains("again")));
 	}
 }

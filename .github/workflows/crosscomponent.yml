@@ -1,0 +1,79 @@
+# crosscomponent: native tests and lints, and the browser suites in headless Chromium.
+name: crosscomponent
+
+on:
+  push:
+    branches: [main, develop]
+    paths: ["crosscomponent/**", "Cargo.toml", ".github/workflows/crosscomponent.yml"]
+  pull_request:
+    paths: ["crosscomponent/**", "Cargo.toml", ".github/workflows/crosscomponent.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2, wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crosscomponent/fixtures
+      - name: Clippy (native, browser, browser without the transpiler)
+        run: |
+          cargo clippy -p crosscomponent -p crosscomponent-transpile -p crosscomponent-macro --all-targets -- -D warnings
+          cargo clippy -p crosscomponent --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy -p crosscomponent --target wasm32-unknown-unknown --no-default-features -- -D warnings
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc -p crosscomponent -p crosscomponent-transpile -p crosscomponent-macro --no-deps
+          cargo doc -p crosscomponent --no-deps --target wasm32-unknown-unknown
+      - name: Tests (builds the fixtures first)
+        run: cargo test -p crosscomponent && cargo test -p crosscomponent-transpile
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2, wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crosscomponent/fixtures
+            crosscomponent/web-test
+            crosscomponent/js
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Playwright and Chromium
+        working-directory: crosscomponent
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - name: Scenarios (with the transpiler, pre-transpiled, shared jco runtime)
+        run: |
+          crosscomponent/web-test/build.sh
+          node crosscomponent/web-test/run.mjs
+          node crosscomponent/web-test/run.mjs --lean
+          node crosscomponent/web-test/run.mjs --runtime
+      - name: JavaScript SDK
+        run: |
+          crosscomponent/js/build.sh
+          node crosscomponent/js/test/run.mjs

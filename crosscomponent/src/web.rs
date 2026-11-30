@@ -181,10 +181,6 @@ fn count(which: usize) {
 	});
 }
 
-/// Bump when the transpile options or `jsfix` change, so stale IndexedDB entries are ignored
-/// (and bump `pretranspiled::VERSION` with it).
-#[cfg(feature = "transpiler")]
-const CACHE_FORMAT: u32 = 1;
 
 pub fn set_jco_runtime_url(url: Option<&str>) {
 	JCO_RUNTIME_URL.with(|u| *u.borrow_mut() = url.map(str::to_string));
@@ -238,7 +234,7 @@ async fn from_pretranspiled(name: &str, bytes: &[u8], p: Pretranspiled) -> Resul
 #[cfg(not(feature = "transpiler"))]
 async fn transpiled(name: &str, _: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	Err(Error::Unsupported(format!(
-		"{name}: loading a component in a browser needs crosscomponent's `transpiler` feature; load one made with `pretranspile` instead"
+		"{name}: loading a component in a browser needs crosscomponent's `transpiler` feature; load one made with `crosscomponent_transpile::pretranspile` instead"
 	)))
 }
 
@@ -248,7 +244,8 @@ async fn transpiled(name: &str, _: &[u8]) -> Result<Rc<Transpiled>, Error> {
 async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let runtime = JCO_RUNTIME_URL.with(|u| u.borrow().clone());
 	let key = format!(
-		"{CACHE_FORMAT}:{}:{}:{}",
+		"{}:{}:{}:{}",
+		crosscomponent_transpile::VERSION,
 		env!("CARGO_PKG_VERSION"),
 		crate::sha256_hex(bytes),
 		runtime.as_deref().unwrap_or("")
@@ -261,7 +258,8 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let (source, imports, core, from_disk) = match stored {
 		Some((source, imports, core)) => (source, imports, core, true),
 		None => {
-			let (source, imports, core) = crate::transpile::transpile_now(name, bytes, runtime)?;
+			let (source, imports, core) = crosscomponent_transpile::transpile(bytes, runtime)
+				.map_err(|e| Error::Invalid(format!("{name}: {e}")))?;
 			(source, imports, core, false)
 		}
 	};
@@ -278,7 +276,7 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 }
 
 #[cfg(feature = "transpiler")]
-use crate::transpile::Parts;
+use crosscomponent_transpile::Parts;
 
 /// A record from IndexedDB, or `None` if there is none or it doesn't have the right shape.
 #[cfg(feature = "transpiler")]
