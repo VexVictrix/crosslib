@@ -28,6 +28,7 @@ rt.unload(id)                                             // Err(InUse) if other
 rt.unload_with_dependents(id) -> Vec<ComponentId>         // dependents first
 rt.components(), rt.exports(id), rt.dependencies(id), rt.stdout(id), rt.stderr(id)
 set_wasi_shim_url(url)                                    // browser: where WASI comes from
+bindgen!({ path: "wit", world: "w" })                     // typed bindings (below)
 Val                                                       // dynamic component-model values
 Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing granted
 ```
@@ -246,6 +247,48 @@ its canonical-ABI implementation and semantics instead of writing our own.
   - the cost model is "instructions in the run", not wasmtime's exact per-operator count;
   - the rewrite only happens when a limit is set, so unlimited components run unmodified.
 
+## Typed bindings
+
+`bindgen!` (crate `crosscomponent-macro`, feature `bindgen`, on by default) reads a WIT world
+at compile time with wit-parser. It generates plain Rust over the `Val` API, so the same
+code works on every backend and nothing backend-specific is generated.
+
+- **Modules:** every interface of the world becomes a module `ns::package::interface`
+  with a `NAME` constant. WASI imports are skipped, since the runtime provides them.
+- **Types:** they implement `typed::IntoVal` / `typed::FromVal`.
+
+  | WIT | Rust |
+  |---|---|
+  | records | structs |
+  | variants, enums | enums |
+  | flags | structs of `bool`s |
+  | `list`, `option`, `result`, `tuple` | `Vec`, `Option`, `Result`, tuples |
+  | resources | `Handle { rep }` structs |
+
+  Names follow Rust conventions, and keywords get a trailing `_`.
+- **Imported interfaces** get a `Host` trait (`&self` methods returning
+  `Result<T, String>`, `Send + Sync + 'static`) and `add_to_runtime(rt, Arc<impl Host>)`.
+  That registers each function with `host_func` and each resource with `host_resource`;
+  the resource's `*_drop` trait method is its drop callback. Resource functions become
+  `entity_new`, `entity_move_by(&self, this: &Entity, ..)` and `entity_spawn`. A
+  top-level `borrow` parameter is `&Handle`.
+- **Exported interfaces** get `Exports { id }` with an `async` method per function, which
+  converts the arguments, calls `Runtime::call` and converts the result. Functions
+  exported at the world level go in a root `Exports`.
+- **Handles and resource types:** converting a handle into a `Val` needs its
+  `ResourceType`, which only exists once `host_resource` has run. So conversions take a
+  `typed::Cx` (`Runtime::typed_cx`) that looks resource types up by interface and name in
+  the runtime's shared table, including types defined later.
+- **Rebuilds:** `include_str!` of every WIT file makes Cargo rebuild when the WIT changes.
+- **Limits:**
+  - In `Exports`, functions of resources defined by *components* aren't generated, since
+    those resources can't be `Val`s yet. Their handle types exist, but converting one
+    fails with `Error::Unsupported`.
+  - A record field of type `borrow<T>` becomes an owned handle.
+  - Async functions are skipped.
+  - Generated paths use `::crosscomponent`, so the crate must be a direct dependency
+    under that name.
+
 ## Tests
 
 `tests/scenarios/mod.rs` holds one suite of scenarios that return `Err(message)` instead of
@@ -258,7 +301,10 @@ node web-test/run.mjs
 ```
 
 `build.sh` builds the fixtures, runs wasm-bindgen 0.2.130 and vendors the shim. Every
-scenario runs on both backends.
+scenario runs on both backends, `typed_bindings` included. `web-test` adds a browser-only
+check that unloaded host handles are collected (Chromium with `--expose-gc`).
+`tests/bindgen.rs` compiles bindings for a WIT file with every supported type
+(`tests/wit/kitchen.wit`) and checks their conversions.
 
 ## Constraints that shape it
 
@@ -277,9 +323,10 @@ scenario runs on both backends.
    Next: a feature to drop the transpiler for hosts that ship pre-transpiled components,
    and caching transpiled output.
 3. ✅ Resources across components (proxies natively, wrappers in browsers), and resources
-   defined by the host. Next: typed bindings over `Val` (a `bindgen!`-style macro from
-   WIT), and component-defined resources as `Val`s.
-4. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
+   defined by the host. Next: component-defined resources as `Val`s.
+4. ✅ Typed bindings (`bindgen!`). Next: typed calls to component-defined resources, once
+   they can be `Val`s.
+5. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
    runtime, for wall-clock timeouts.
-5. JS SDK (npm) wrapping the web backend.
-6. Component-model async / WASI 0.3.
+6. JS SDK (npm) wrapping the web backend.
+7. Component-model async / WASI 0.3.

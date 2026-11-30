@@ -6,7 +6,13 @@ description = "Load and dynamically link WebAssembly components, with one API on
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = ["bindgen"]
+# The `bindgen!` macro: typed bindings generated from WIT.
+bindgen = ["dep:crosscomponent-macro"]
+
 [dependencies]
+crosscomponent-macro = { path = "macro", optional = true }
 # Rewriting core modules to enforce limits on engines without them (browsers).
 wasm-encoder = { version = "0.263", default-features = false, features = ["std", "wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features"] }

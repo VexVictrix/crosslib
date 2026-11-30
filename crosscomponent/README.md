@@ -33,6 +33,22 @@ rt.run(cli).await?;
 rt.unload_with_dependents(core)?;                   // removes `mod` too
 ```
 
+Or generate typed bindings from the WIT and skip `Val` entirely:
+
+```rust
+crosscomponent::bindgen!({ path: "wit", world: "mod" });
+use game::api::{world, plugin};
+
+impl world::Host for MyGame {                       // the interfaces you provide
+	fn entity_new(&self, name: String) -> Result<world::Entity, String> { ... }
+	fn entity_drop(&self, e: world::Entity) { ... }   // a component dropped its handle
+}
+world::add_to_runtime(&mut rt, Arc::new(my_game))?;
+
+let id = rt.load("mod", &mod_bytes).await?;
+plugin::Exports::from(id).on_tick(&mut rt, 0.016).await?;  // the interfaces it exports
+```
+
 Natively this runs on wasmtime. In the browser, components are transpiled in-process with
 jco's Rust core and WASI comes from `@bytecodealliance/preview2-shim` (point
 `crosscomponent::set_wasi_shim_url` at a self-hosted copy for offline use). Fuel and memory

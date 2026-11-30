@@ -22,10 +22,35 @@ mod jsfix;
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
 mod limits;
 mod name;
+pub mod typed;
 mod val;
 
 pub use name::InterfaceName;
 pub use val::{Resource, ResourceType, Val};
+
+/// Generates typed Rust bindings from WIT (feature `bindgen`, on by default).
+///
+/// ```ignore
+/// crosscomponent::bindgen!({ path: "wit", world: "my-world" });
+/// ```
+///
+/// `path` is a WIT file or directory, relative to the crate's `Cargo.toml`; `world` can be
+/// left out if the package has one world. For every interface of the world, except WASI's
+/// imports, it generates a module (`ns::package::interface`) with:
+///
+/// - **types:** records become structs, variants and enums become enums, flags become
+///   structs of `bool`s, and resources become handle structs holding the host's `rep`;
+/// - **imported interfaces:** a `Host` trait to implement, and `add_to_runtime(rt, host)`
+///   to register it. Functions return `Result<T, String>`; `Err` fails the guest's call
+///   with [`Error::Host`]. Resource functions are named `entity_new`, `entity_move_by`,
+///   `entity_spawn`, and `entity_drop` is called when a component drops a handle;
+/// - **exported interfaces:** an `Exports` struct (`Exports::from(component_id)`) with an
+///   `async` method per function, calling [`Runtime::call`].
+///
+/// Borrowed handles are `&Handle` parameters. Functions of resources that *components*
+/// define aren't generated in `Exports`, because those resources can't be values yet.
+#[cfg(feature = "bindgen")]
+pub use crosscomponent_macro::bindgen;
 
 use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
@@ -49,20 +74,21 @@ pub(crate) type DropFn = Arc<dyn Fn(u32) + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct HostDefs {
 	funcs: BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
-	resources: BTreeMap<InterfaceName, BTreeMap<String, ResourceType>>,
+	/// Shared with [`typed::Cx`], so typed handles can find their resource types.
+	resources: typed::ResourceMap,
 }
 
 /// One host interface, as seen by an importing component.
 pub(crate) struct HostInterface<'a> {
 	funcs: Option<&'a BTreeMap<String, HostFn>>,
-	resources: Option<&'a BTreeMap<String, ResourceType>>,
+	resources: Option<BTreeMap<String, ResourceType>>,
 }
 
 impl HostDefs {
 	/// The host interface an import named `wanted` resolves to, if any.
 	pub(crate) fn interface(&self, wanted: &InterfaceName) -> Option<HostInterface<'_>> {
 		let funcs = self.funcs.iter().find(|(n, _)| wanted.accepts(n)).map(|(_, f)| f);
-		let resources = self.resources.iter().find(|(n, _)| wanted.accepts(n)).map(|(_, r)| r);
+		let resources = self.resources.read().unwrap().iter().find(|(n, _)| wanted.accepts(n)).map(|(_, r)| r.clone());
 		(funcs.is_some() || resources.is_some()).then_some(HostInterface { funcs, resources })
 	}
 }
@@ -73,7 +99,7 @@ impl HostInterface<'_> {
 	}
 
 	pub(crate) fn resource(&self, name: &str) -> Option<ResourceType> {
-		self.resources?.get(name).copied()
+		self.resources.as_ref()?.get(name).copied()
 	}
 }
 
@@ -166,8 +192,13 @@ impl Runtime {
 	) -> Result<ResourceType, Error> {
 		let iface = InterfaceName::parse(interface)?;
 		let ty = self.inner.define_resource(Arc::new(drop));
-		self.host.resources.entry(iface).or_default().insert(name.to_string(), ty);
+		self.host.resources.write().unwrap().entry(iface).or_default().insert(name.to_string(), ty);
 		Ok(ty)
+	}
+
+	/// The context typed bindings convert values with (see [`typed`]).
+	pub fn typed_cx(&self) -> typed::Cx {
+		typed::Cx { resources: self.host.resources.clone() }
 	}
 
 	/// Loads, links and instantiates a component with the runtime's [`Config`]. Its exported

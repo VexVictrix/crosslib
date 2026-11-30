@@ -1,0 +1,28 @@
+/// Every kind of type the bindings support, for tests/bindgen.rs.
+package test:kitchen@1.0.0;
+
+interface sink {
+  enum color { red, light-green }
+  flags perms { read, write, exec }
+  record item {
+    name: string,
+    tags: list<string>,
+    color: color,
+    perms: perms,
+    pos: tuple<s32, s32>,
+    note: option<string>,
+    %type: u8,
+  }
+  variant event { created(item), deleted(u64), cleared }
+  type items = list<item>;
+
+  /// `rt` is also the name of the runtime parameter of generated methods.
+  take: func(items: items, rt: u32) -> result<option<event>, string>;
+  nothing: func();
+}
+
+world kitchen {
+  import sink;
+  export sink;
+  export ping: func(n: u32) -> u32;
+}
