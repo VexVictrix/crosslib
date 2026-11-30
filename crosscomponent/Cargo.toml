@@ -1,0 +1,16 @@
+[package]
+name = "crosscomponent"
+version = "0.1.0"
+authors = ["VexVictrix <vexvictrix@gmail.com>"]
+description = "Load and dynamically link WebAssembly components, with one API on native platforms and WebAssembly."
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+wasmtime = "51"
+wasmtime-wasi = "51"
+
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
+futures-lite = "2.6.1"

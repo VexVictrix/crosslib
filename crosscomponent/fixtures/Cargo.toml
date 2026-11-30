@@ -1,0 +1,13 @@
+# Guest components used by crosscomponent's tests. Its own workspace, built for wasm32-wasip2
+# by tests/common (or by hand: cargo build --release --target wasm32-wasip2).
+[workspace]
+resolver = "2"
+members = ["hello", "provider", "consumer", "spin"]
+
+[workspace.dependencies]
+wit-bindgen = "0.57"
+
+[profile.release]
+opt-level = "s"
+debug = false
+strip = true

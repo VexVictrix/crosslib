@@ -13,3 +13,6 @@ pub use crossfetch;
 
 #[cfg(feature = "crossthreads")]
 pub use crossthreads;
+
+#[cfg(feature = "crosscomponent")]
+pub use crosscomponent;

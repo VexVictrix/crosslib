@@ -1,0 +1,36 @@
+package test:fixtures@0.1.0;
+
+/// Provided by the host.
+interface log {
+  log: func(msg: string);
+}
+
+/// Exported by `provider`, imported by `consumer`.
+interface math {
+  record point { x: s32, y: s32 }
+  variant shape { circle(u32), rect(point), empty }
+
+  add: func(a: u32, b: u32) -> u32;
+  greet: func(name: string) -> string;
+  translate: func(p: point, dx: s32) -> point;
+  area: func(s: shape) -> result<u64, string>;
+}
+
+/// Exported by `consumer` and `spin`.
+interface app {
+  run: func() -> string;
+}
+
+world provider {
+  import log;
+  export math;
+}
+
+world consumer {
+  import math;
+  export app;
+}
+
+world spin {
+  export app;
+}

@@ -1,0 +1,29 @@
+# CrossComponent
+Load WebAssembly components and link them to each other at runtime, with one API on native
+platforms and WebAssembly. Components are sandboxed: they get nothing unless you grant it.
+
+```rust
+use crosscomponent::{Config, Output, Runtime, Val};
+
+let mut rt = Runtime::new(Config { stdout: Output::Inherit, fuel: Some(100_000_000), ..Config::default() })?;
+
+// Interfaces your program offers to components.
+rt.host_func("game:api/log@1.0.0", "log", |args| {
+	println!("mod says {}", args[0].as_str().unwrap_or_default());
+	Ok(vec![])
+})?;
+
+let core = rt.load("core", &core_bytes).await?;     // exports game:mod/math
+let mod_ = rt.load("mod", &mod_bytes).await?;       // imports game:mod/math from `core`
+let out = rt.call(mod_, "game:mod/plugin", "on-tick", &[Val::F32(0.016)]).await?;
+
+let cli = rt.load("tool", &wasi_cli_bytes).await?;  // any WASI 0.2 command
+rt.run(cli).await?;
+
+rt.unload_with_dependents(core)?;                   // removes `mod` too
+```
+
+Natively this runs on wasmtime. The browser backend is not implemented yet; see
+[DESIGN.md](DESIGN.md) for the plan, the linking rules and what isn't supported yet.
+
+Tests build the guest components in `fixtures/` and need `rustup target add wasm32-wasip2`.

@@ -1,0 +1,245 @@
+//! Load WebAssembly components and link them to each other at runtime, with one API on
+//! native platforms and in the browser.
+//!
+//! A [`Runtime`] holds loaded components. When a component is loaded, each interface it
+//! imports is satisfied by WASI, by a host interface defined with [`Runtime::host_func`], or by
+//! a component loaded earlier that exports it. Components are untrusted: each runs in its own
+//! sandbox with no filesystem, network or environment unless [`Config`] grants it, and with
+//! optional fuel and memory limits.
+//!
+//! See `DESIGN.md` for the backends and their trade-offs.
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[path = "native.rs"]
+mod backend;
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[path = "web.rs"]
+mod backend;
+
+mod name;
+mod val;
+
+pub use name::InterfaceName;
+pub use val::Val;
+
+use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
+
+/// Identifies a component loaded into a [`Runtime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ComponentId(u64);
+
+impl fmt::Display for ComponentId {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "#{}", self.0)
+	}
+}
+
+/// A host function: takes the guest's arguments and returns its results.
+pub type HostFn = Arc<dyn Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
+
+/// Where a component's stdout or stderr goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Output {
+	/// Discarded.
+	#[default]
+	Discard,
+	/// Written to the host's stdout/stderr (the browser console on the web).
+	Inherit,
+	/// Kept in memory; read it with [`Runtime::stdout`] / [`Runtime::stderr`].
+	Capture,
+}
+
+/// What a component may do. The default grants nothing: no arguments, environment,
+/// filesystem or network; output is discarded, and memory is capped at 64 MiB.
+#[derive(Clone, Debug)]
+pub struct Config {
+	/// `wasi:cli` arguments (the program name is not added for you).
+	pub args: Vec<String>,
+	/// `wasi:cli` environment variables.
+	pub env: Vec<(String, String)>,
+	pub stdout: Output,
+	pub stderr: Output,
+	/// Fuel granted for each call into the component, including instantiation. Roughly one
+	/// unit per wasm instruction. `None` means unlimited. Native only for now.
+	pub fuel: Option<u64>,
+	/// Maximum bytes of linear memory per memory. `None` means unlimited. Native only for now.
+	pub max_memory: Option<usize>,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			args: Vec::new(),
+			env: Vec::new(),
+			stdout: Output::Discard,
+			stderr: Output::Discard,
+			fuel: None,
+			max_memory: Some(64 << 20),
+		}
+	}
+}
+
+/// The runtime: loaded components, host interfaces, and the links between them.
+///
+/// Not `Send` on any target, because in the browser it holds JavaScript objects.
+pub struct Runtime {
+	inner: backend::Runtime,
+	host: BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
+	_not_send: PhantomData<*const ()>,
+}
+
+impl Runtime {
+	/// Creates a runtime. `config` is used by [`load`](Self::load).
+	pub fn new(config: Config) -> Result<Self, Error> {
+		Ok(Self { inner: backend::Runtime::new(config)?, host: BTreeMap::new(), _not_send: PhantomData })
+	}
+
+	/// Defines function `func` of host interface `interface` (`ns:pkg/iface@version`).
+	/// Takes effect for components loaded afterwards. Host interfaces win over interfaces
+	/// exported by components; interfaces under `wasi:` are always the runtime's own.
+	pub fn host_func(
+		&mut self,
+		interface: &str,
+		func: &str,
+		f: impl Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
+	) -> Result<&mut Self, Error> {
+		let name = InterfaceName::parse(interface)?;
+		self.host.entry(name).or_default().insert(func.to_string(), Arc::new(f));
+		Ok(self)
+	}
+
+	/// Loads, links and instantiates a component with the runtime's [`Config`]. Its exported
+	/// interfaces become available to components loaded after it. `name` is for messages.
+	pub async fn load(&mut self, name: &str, bytes: &[u8]) -> Result<ComponentId, Error> {
+		let config = self.inner.config().clone();
+		self.load_with(name, bytes, config).await
+	}
+
+	/// Like [`load`](Self::load), with this component's own [`Config`].
+	pub async fn load_with(&mut self, name: &str, bytes: &[u8], config: Config) -> Result<ComponentId, Error> {
+		self.inner.load(name, bytes, config, &self.host).await
+	}
+
+	/// Calls `func` of the interface `interface` exported by component `id`. `interface`
+	/// may omit or loosen the version (`test:fixtures/math` matches `test:fixtures/math@0.1.0`).
+	/// An empty `interface` calls a function exported at the top level of the component.
+	pub async fn call(&mut self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
+		self.inner.call(id, interface, func, args).await
+	}
+
+	/// Runs a WASI command (`wasi:cli/run`). `Ok` if it returned success or exited with 0.
+	pub async fn run(&mut self, id: ComponentId) -> Result<(), Error> {
+		match self.call(id, "wasi:cli/run@0.2.0", "run", &[]).await?.as_slice() {
+			[Val::Result(Ok(_))] => Ok(()),
+			[Val::Result(Err(_))] => Err(Error::Exit(1)),
+			other => Err(Error::Type(format!("wasi:cli/run returned {other:?}"))),
+		}
+	}
+
+	/// Unloads component `id`. Fails with [`Error::InUse`] if components linked to it are
+	/// still loaded; see [`unload_with_dependents`](Self::unload_with_dependents).
+	pub fn unload(&mut self, id: ComponentId) -> Result<(), Error> {
+		let dependents = self.inner.dependents(id)?;
+		if !dependents.is_empty() {
+			return Err(Error::InUse { id, dependents });
+		}
+		self.inner.unload(id)
+	}
+
+	/// Unloads component `id` and everything linked to it, directly or not. Returns the ids
+	/// unloaded, dependents first.
+	pub fn unload_with_dependents(&mut self, id: ComponentId) -> Result<Vec<ComponentId>, Error> {
+		let mut order = Vec::new();
+		self.collect_dependents(id, &mut order)?;
+		for &c in &order {
+			self.inner.unload(c)?;
+		}
+		Ok(order)
+	}
+
+	fn collect_dependents(&self, id: ComponentId, order: &mut Vec<ComponentId>) -> Result<(), Error> {
+		for d in self.inner.dependents(id)? {
+			self.collect_dependents(d, order)?;
+		}
+		if !order.contains(&id) {
+			order.push(id);
+		}
+		Ok(())
+	}
+
+	/// The loaded components, oldest first.
+	pub fn components(&self) -> Vec<ComponentId> {
+		self.inner.components()
+	}
+
+	/// The interfaces component `id` exports, with their full names.
+	pub fn exports(&self, id: ComponentId) -> Result<Vec<InterfaceName>, Error> {
+		self.inner.exports(id)
+	}
+
+	/// The components `id` was linked to when it was loaded.
+	pub fn dependencies(&self, id: ComponentId) -> Result<Vec<ComponentId>, Error> {
+		self.inner.dependencies(id)
+	}
+
+	/// Output captured from component `id` with [`Output::Capture`] (empty otherwise).
+	pub fn stdout(&self, id: ComponentId) -> Result<String, Error> {
+		self.inner.output(id, false)
+	}
+
+	/// Like [`stdout`](Self::stdout), for stderr.
+	pub fn stderr(&self, id: ComponentId) -> Result<String, Error> {
+		self.inner.output(id, true)
+	}
+}
+
+/// Why a runtime operation failed.
+#[derive(Debug)]
+pub enum Error {
+	/// The bytes aren't a valid component, or the backend rejected it.
+	Invalid(String),
+	/// An import of `component` that nothing provides.
+	UnresolvedImport { component: String, import: String },
+	/// A feature this prototype doesn't support yet (e.g. resources across components).
+	Unsupported(String),
+	/// No component with this id.
+	NoSuchComponent(ComponentId),
+	/// The component has no such export.
+	NoSuchExport(String),
+	/// Other components are linked to `id`.
+	InUse { id: ComponentId, dependents: Vec<ComponentId> },
+	/// A value didn't match the expected type.
+	Type(String),
+	/// The guest trapped. A trapped component can't be called again.
+	Trap(String),
+	/// The guest used up its fuel.
+	OutOfFuel,
+	/// The guest called back into a component that is already running.
+	Reentrant(String),
+	/// A WASI command exited with a non-zero status.
+	Exit(i32),
+	/// A host function returned an error.
+	Host(String),
+}
+
+impl fmt::Display for Error {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Error::Invalid(m) => write!(f, "invalid component: {m}"),
+			Error::UnresolvedImport { component, import } => write!(f, "{component}: nothing provides import {import}"),
+			Error::Unsupported(m) => write!(f, "unsupported: {m}"),
+			Error::NoSuchComponent(id) => write!(f, "no component {id}"),
+			Error::NoSuchExport(m) => write!(f, "no such export: {m}"),
+			Error::InUse { id, dependents } => write!(f, "component {id} is used by {dependents:?}"),
+			Error::Type(m) => write!(f, "type mismatch: {m}"),
+			Error::Trap(m) => write!(f, "guest trapped: {m}"),
+			Error::OutOfFuel => write!(f, "guest ran out of fuel"),
+			Error::Reentrant(m) => write!(f, "reentrant call into {m}"),
+			Error::Exit(code) => write!(f, "exited with status {code}"),
+			Error::Host(m) => write!(f, "host function failed: {m}"),
+		}
+	}
+}
+
+impl std::error::Error for Error {}
