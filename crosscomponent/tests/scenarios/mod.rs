@@ -749,6 +749,74 @@ pub async fn timeout(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// A future that is pending once before it completes, so an async host function really
+/// waits: natively the thread parks, in browsers the guest is suspended (JSPI).
+struct YieldOnce(bool);
+
+impl std::future::Future for YieldOnce {
+	type Output = ();
+	fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+		if self.0 {
+			return std::task::Poll::Ready(());
+		}
+		self.0 = true;
+		cx.waker().wake_by_ref();
+		std::task::Poll::Pending
+	}
+}
+
+/// Async host functions: the guest waits for them, components linked to one that imports
+/// them wait too, errors fail the call, and `Config::timeout` covers the wait.
+pub async fn async_host_functions(f: &Fixtures) -> Result {
+	use std::time::Duration;
+	let logged = Arc::new(Mutex::new(Vec::new()));
+	let mut rt = Runtime::new(capture()).unwrap();
+	let l = logged.clone();
+	ok!(rt.host_func_async("test:fixtures/log", "log", move |caller, args| {
+		let l = l.clone();
+		async move {
+			YieldOnce(false).await;
+			l.lock().unwrap().push((caller, args[0].as_str().unwrap_or_default().to_string()));
+			Ok(vec![])
+		}
+	}));
+	let p = match rt.load("provider", &f["provider"]).await {
+		// Pre-transpiled components (the lean browser build) can't import async functions.
+		Err(Error::Unsupported(m)) if m.contains("pre-transpiled") => return Ok(()),
+		r => ok!(r),
+	};
+	let r = ok!(rt.call(p, "test:fixtures/math", "greet", &["async".into()]).await);
+	ensure!(r == [Val::from("hello, async!")], "greet {r:?}");
+	let r = ok!(rt.call(p, "test:fixtures/math", "add", &[1u32.into(), 2u32.into()]).await);
+	ensure!(r == [Val::U32(3)], "add {r:?}");
+	// The consumer imports from the provider, so it waits too.
+	let c = ok!(rt.load("consumer", &f["consumer"]).await);
+	let out = ok!(rt.call(c, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("42 hello, consumer! (6, 3) Ok(18) Err(\"empty shape\")")], "run {out:?}");
+	let got = logged.lock().unwrap().clone();
+	ensure!(got == [(p, "greeting async".to_string()), (p, "greeting consumer".to_string())], "logged {got:?}");
+
+	let mut rt = Runtime::new(capture()).unwrap();
+	ok!(rt.host_func_async("test:fixtures/log", "log", |_, _| async {
+		YieldOnce(false).await;
+		Err("no logging".to_string())
+	}));
+	let p = ok!(rt.load("provider", &f["provider"]).await);
+	let err = rt.call(p, "test:fixtures/math", "greet", &["x".into()]).await.err();
+	ensure!(matches!(&err, Some(Error::Host(m)) if m == "no logging"), "host error: {err:?}");
+
+	// A wait past the deadline ends the call.
+	let mut rt = Runtime::new(Config { timeout: Some(Duration::from_millis(100)), ..capture() }).unwrap();
+	ok!(rt.host_func_async("test:fixtures/log", "log", |_, _| std::future::pending()));
+	let p = ok!(rt.load("provider", &f["provider"]).await);
+	let err = rt.call(p, "test:fixtures/math", "greet", &["x".into()]).await.err();
+	ensure!(matches!(err, Some(Error::Timeout)), "timeout: {err:?}");
+	let after = rt.call(p, "test:fixtures/math", "add", &[1u32.into(), 2u32.into()]).await;
+	// The timeout trapped the component, as on every backend: it can only be unloaded.
+	ensure!(matches!(after, Err(Error::Trap(_))), "after timeout: {after:?}");
+	Ok(())
+}
+
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
 	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
 		Ok([Val::U32(n)]) => Ok(*n),
@@ -779,5 +847,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("timeout", timeout(f).await),
 		("component_resources_in_host_functions", component_resources_in_host_functions(f).await),
 		("host_function_caller", host_function_caller(f).await),
+		("async_host_functions", async_host_functions(f).await),
 	]
 }

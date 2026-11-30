@@ -49,6 +49,13 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
   - `stdout` / `stderr`: `"discard"`, `"inherit"` or `"capture"`;
   - `fuel`, `maxMemory`, and `timeout` (milliseconds, per call);
   - `allowImports`: patterns such as `"wasi:cli/*"` or `"game:api/world"`.
+- **Host functions:** `rt.hostFunc(iface, name, fn, options)`.
+  - `{ withCaller: true }` passes the calling component's id first.
+  - `{ async: true }`: `fn` may return a promise, and the component waits for it,
+    suspended (JSPI), while your page goes on. The component's `timeout` covers the wait;
+    running out, or `fn` rejecting, leaves the component usable only for unloading.
+    Components that import an async function, and those importing from them, make slower
+    calls; pre-transpiled components can't import one.
 - **Linking:** each import comes from the host, or from the most recently loaded component
   exporting it. Choose a different one with `rt.setProvider(iface, name)`.
   - `rt.loadAll([...])` loads a batch in dependency order.

@@ -5,13 +5,13 @@
 //! decoded with wit-parser. See DESIGN.md.
 
 use crate::{
-	CallerHostFn, ComponentId, Config, DropFn, Error, HostDefs, HostInterface, JsHostFn, InterfaceName, Output, Resource, ResourceType,
+	ComponentId, Config, DropFn, Error, HostDefs, HostFunc, HostInterface, JsHostFn, InterfaceName, Output, Resource, ResourceType,
 	Val,
 	limits::{self, Limits},
 };
 use crate::pretranspiled::{self, Pretranspiled};
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
-use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
+use js_sys::{Array, BigInt, Function, Map, Object, Promise, Reflect, Uint8Array};
 use std::{
 	cell::{Cell, RefCell},
 	collections::{BTreeMap, HashMap, VecDeque},
@@ -77,7 +77,11 @@ extern "C" {
 	#[wasm_bindgen(js_name = cachePut)]
 	async fn cache_put(key: &str, source: &str, imports: &Array, core: &Array);
 	#[wasm_bindgen(js_name = hostJs)]
-	fn host_js(f: &js_sys::Function, owned: &Array, escaping: &Array, state: &Object, caller: &JsValue) -> JsValue;
+	fn host_js(f: &js_sys::Function, owned: &Array, escaping: &Array, state: &Object, caller: &JsValue, is_async: bool) -> JsValue;
+	#[wasm_bindgen(js_name = raceDeadline)]
+	fn race_deadline(state: &Object, p: &Promise) -> Promise;
+	#[wasm_bindgen(js_name = hasJspi)]
+	fn has_jspi() -> bool;
 	fn unspread(f: &JsValue) -> JsValue;
 	#[wasm_bindgen(js_name = expressArgs)]
 	fn express_args(args: &Array, state: &Object) -> Array;
@@ -232,7 +236,7 @@ async fn from_pretranspiled(name: &str, bytes: &[u8], p: Pretranspiled) -> Resul
 
 /// Without the transpiler, browsers only load pre-transpiled components.
 #[cfg(not(feature = "transpiler"))]
-async fn transpiled(name: &str, _: &[u8]) -> Result<Rc<Transpiled>, Error> {
+async fn transpiled(name: &str, _: &[u8], _: &[String]) -> Result<Rc<Transpiled>, Error> {
 	Err(Error::Unsupported(format!(
 		"{name}: loading a component in a browser needs crosscomponent's `transpiler` feature; load one made with `crosscomponent_transpile::pretranspile` instead"
 	)))
@@ -241,10 +245,15 @@ async fn transpiled(name: &str, _: &[u8]) -> Result<Rc<Transpiled>, Error> {
 /// Transpiles `bytes` and imports the generated JS, or reuses an earlier result for the
 /// same bytes and runtime URL: from memory, or from IndexedDB in an earlier page visit.
 #[cfg(feature = "transpiler")]
-async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
+async fn transpiled(name: &str, bytes: &[u8], async_imports: &[String]) -> Result<Rc<Transpiled>, Error> {
 	let runtime = JCO_RUNTIME_URL.with(|u| u.borrow().clone());
+	// The same component transpiles differently with different async imports.
+	let asyncs = match async_imports {
+		[] => String::new(),
+		a => format!(":async:{}", crate::sha256_hex(a.join("\n").as_bytes())),
+	};
 	let key = format!(
-		"{}:{}:{}:{}",
+		"{}:{}:{}:{}{asyncs}",
 		crosscomponent_transpile::VERSION,
 		env!("CARGO_PKG_VERSION"),
 		crate::sha256_hex(bytes),
@@ -258,7 +267,7 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let (source, imports, core, from_disk) = match stored {
 		Some((source, imports, core)) => (source, imports, core, true),
 		None => {
-			let (source, imports, core) = crosscomponent_transpile::transpile(bytes, runtime)
+			let (source, imports, core) = crosscomponent_transpile::transpile(bytes, runtime, async_imports)
 				.map_err(|e| Error::Invalid(format!("{name}: {e}")))?;
 			(source, imports, core, false)
 		}
@@ -327,6 +336,8 @@ struct Types {
 
 struct Loaded {
 	name: String,
+	/// Transpiled for JSPI: its exports return promises.
+	is_async: bool,
 	instance: JsValue,
 	/// `{ busy, name }`, shared with the guards around this component's exports.
 	state: Object,
@@ -378,9 +389,24 @@ impl Runtime {
 		let types = Rc::new(Types { resolve, world, handles });
 		// Known before instantiating, so host functions can tell who calls them.
 		let id = fixed_id.unwrap_or(ComponentId(self.next_id));
+		let async_imports = self.async_imports(&types, host);
+		if !async_imports.is_empty() {
+			if pre.is_some() {
+				return Err(Error::Unsupported(format!(
+					"{name}: a pre-transpiled component can't import async functions ({})",
+					async_imports[0]
+				)));
+			}
+			if !has_jspi() {
+				return Err(Error::Unsupported(format!(
+					"{name}: importing async functions ({}) needs JSPI (WebAssembly.Suspending)",
+					async_imports[0]
+				)));
+			}
+		}
 		let transpiled = match pre {
 			Some(p) => from_pretranspiled(name, bytes, p).await?,
-			None => transpiled(name, bytes).await?,
+			None => transpiled(name, bytes, &async_imports).await?,
 		};
 
 		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
@@ -447,13 +473,7 @@ impl Runtime {
 					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name, state: &state, id };
 					ctx.object(iface, &self.hosts, &self.pending, &mut closures)?.into()
 				} else {
-					let (&pid, provider) = self
-						.components
-						.iter()
-						.rev()
-						.filter(|(_, c)| c.exports.iter().any(|e| wanted.accepts(e)))
-				.find(|(_, c)| host.provider(&wanted).is_none_or(|p| p == c.name))
-						.ok_or_else(unresolved)?;
+					let (&pid, provider) = self.provider_for(&wanted, host).ok_or_else(unresolved)?;
 					let export = provider.exports.iter().find(|e| wanted.accepts(e)).unwrap();
 					let iface_obj = provider.export_object(export);
 					if iface_obj.is_undefined() {
@@ -489,6 +509,7 @@ impl Runtime {
 			id,
 			Loaded {
 				name: name.to_string(),
+				is_async: !async_imports.is_empty(),
 				instance,
 				state,
 				types,
@@ -501,6 +522,62 @@ impl Runtime {
 			},
 		);
 		Ok(id)
+	}
+
+	/// The component that an import of `wanted` links to, when no host interface provides
+	/// it: the one chosen with `set_provider`, or the most recently loaded.
+	fn provider_for(&self, wanted: &InterfaceName, host: &HostDefs) -> Option<(&ComponentId, &Loaded)> {
+		self.components
+			.iter()
+			.rev()
+			.filter(|(_, c)| c.exports.iter().any(|e| wanted.accepts(e)))
+			.find(|(_, c)| host.provider(wanted).is_none_or(|p| p == c.name))
+	}
+
+	/// The functions a component imports that return promises, named as jco takes them
+	/// (`iface#func`, with and without the version; a bare name at the top level): async
+	/// host functions, and everything imported from an async component.
+	fn async_imports(&self, types: &Types, host: &HostDefs) -> Vec<String> {
+		let resolve = &types.resolve;
+		let mut out = Vec::new();
+		let host_async = |def: &HostInterface, f: &str| {
+			def.js_func(f).map(|j| j.is_async).or_else(|| def.func(f).map(|h| h.is_async())).unwrap_or(false)
+		};
+		if let Some(def) = InterfaceName::parse("").ok().and_then(|n| host.interface(&n)) {
+			for item in resolve.worlds[types.world].imports.values() {
+				if let WorldItem::Function(f) = item
+					&& host_async(&def, &f.name)
+				{
+					out.push(f.name.clone());
+				}
+			}
+		}
+		for (wanted, iface) in types.import_interfaces() {
+			if wanted.base.starts_with("wasi:") {
+				continue;
+			}
+			let funcs = resolve.interfaces[iface].functions.keys();
+			let all = match host.interface(&wanted) {
+				Some(def) => {
+					let asyncs: Vec<&String> = funcs.filter(|f| host_async(&def, f)).collect();
+					for f in asyncs {
+						out.push(format!("{wanted}#{f}"));
+						out.push(format!("{}#{f}", wanted.base));
+					}
+					continue;
+				}
+				None => self.provider_for(&wanted, host).is_some_and(|(_, p)| p.is_async),
+			};
+			if all {
+				for f in funcs {
+					out.push(format!("{wanted}#{f}"));
+					out.push(format!("{}#{f}", wanted.base));
+				}
+			}
+		}
+		out.sort();
+		out.dedup();
+		out
 	}
 
 	/// The component, WIT function and JS object (instance or interface) for a call.
@@ -527,15 +604,21 @@ impl Runtime {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", wit.params.len(), args.len())));
 		}
 		let resolve = &c.types.resolve;
-		let hosts = self.hosts.borrow();
-		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: false };
 		let js_args = Array::new();
-		for (p, v) in wit.params.iter().zip(args) {
-			js_args.push(&to_js(cx, &p.ty, v)?);
+		{
+			let hosts = self.hosts.borrow();
+			let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: false };
+			for (p, v) in wit.params.iter().zip(args) {
+				js_args.push(&to_js(cx, &p.ty, v)?);
+			}
 		}
 		let (f, this, construct) = js_callee(resolve, wit, &target, &js_args, &c.name)?;
 		self.pending.borrow_mut().take();
-		match invoke(&c.state, &f, &this, construct, &js_args) {
+		// Not borrowing `hosts` meanwhile: an async component may be waiting on the host.
+		let settled = settle(invoke(&c.state, &f, &this, construct, &js_args)).await;
+		let hosts = self.hosts.borrow();
+		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: false };
+		match settled {
 			Ok(ret) => Ok(match &wit.result {
 				None => vec![],
 				Some(ty) => match result_types(resolve, ty) {
@@ -576,7 +659,7 @@ impl Runtime {
 		let js_args = express_args(args, &c.state);
 		let (f, this, construct) = js_callee(resolve, wit, &target, &js_args, &c.name)?;
 		self.pending.borrow_mut().take();
-		match invoke(&c.state, &f, &this, construct, &js_args) {
+		match settle(invoke(&c.state, &f, &this, construct, &js_args)).await {
 			Ok(ret) => {
 				let ret = canonical_deep(&ret);
 				Ok(if returns_result { tagged("ok", Some(ret)) } else { ret })
@@ -728,24 +811,42 @@ fn sink(out: Output, buf: &Rc<RefCell<Vec<u8>>>, sinks: &mut Vec<SinkClosure>) -
 fn host_closure(
 	types: Rc<Types>,
 	func: WitFunc,
-	f: CallerHostFn,
+	f: HostFunc,
 	pending: Rc<RefCell<Option<Error>>>,
 	hosts: HostTypes,
 	state: Object,
 	id: ComponentId,
 ) -> JsClosure {
 	Closure::new(move |args: Array| -> Result<JsValue, JsValue> {
-		let hosts = hosts.borrow();
-		let lent = RefCell::new(Vec::new());
-		let cx = &Cx { types: &types, hosts: &hosts, component: Some(&state), lent: Some(&lent), check_only: false };
-		let run = || -> Result<JsValue, Error> {
-			let vals = func
-				.params
-				.iter()
-				.enumerate()
-				.map(|(i, p)| from_js(cx, &p.ty, &args.get(i as u32)))
-				.collect::<Result<Vec<_>, _>>()?;
-			let out = f(id, &vals).map_err(Error::Host)?;
+		// Borrowed handles only last for the call (for an async function, until it settles).
+		let lent: Rc<RefCell<Vec<HeldRef>>> = Rc::new(RefCell::new(Vec::new()));
+		let finish = {
+			let pending = pending.clone();
+			let lent = lent.clone();
+			move |r: Result<JsValue, Error>| {
+				for held in lent.take() {
+					held.0.borrow_mut().take();
+				}
+				r.map_err(|e| {
+					let err = host_error(&e.to_string());
+					*pending.borrow_mut() = Some(e);
+					err
+				})
+			}
+		};
+		let vals = {
+			let hosts = hosts.borrow();
+			let cx = &Cx { types: &types, hosts: &hosts, component: Some(&state), lent: Some(&lent), check_only: false };
+			func.params.iter().enumerate().map(|(i, p)| from_js(cx, &p.ty, &args.get(i as u32))).collect::<Result<Vec<_>, _>>()
+		};
+		let vals = match vals {
+			Ok(v) => v,
+			Err(e) => return finish(Err(e)),
+		};
+		let results = |out: Result<Vec<Val>, String>, hosts: &HostTypes, lent: &RefCell<Vec<HeldRef>>| {
+			let out = out.map_err(Error::Host)?;
+			let hosts = hosts.borrow();
+			let cx = &Cx { types: &types, hosts: &hosts, component: Some(&state), lent: Some(lent), check_only: false };
 			match (&func.result, out.as_slice()) {
 				(None, []) => Ok(JsValue::UNDEFINED),
 				// For a `result` this is `{tag, val}`, which jco's import glue accepts.
@@ -753,23 +854,47 @@ fn host_closure(
 				_ => Err(Error::Type(format!("host function {} returned {} values", func.name, out.len()))),
 			}
 		};
-		let r = run();
-		// Borrowed handles only last for the call.
-		for held in lent.take() {
-			held.0.borrow_mut().take();
+		match &f {
+			HostFunc::Sync(f) => {
+				let r = results(f(id, &vals), &hosts, &lent);
+				finish(r)
+			}
+			HostFunc::Async(f) => {
+				// The guest is suspended (JSPI) until the promise settles, or its deadline passes.
+				let fut = f(id, vals);
+				let (types, func, hosts, st, lent) = (types.clone(), func.clone(), hosts.clone(), state.clone(), lent.clone());
+				let promise = wasm_bindgen_futures::future_to_promise(async move {
+					let out = fut.await;
+					let results = |out: Result<Vec<Val>, String>| -> Result<JsValue, Error> {
+						let out = out.map_err(Error::Host)?;
+						let hosts = hosts.borrow();
+						let cx = &Cx { types: &types, hosts: &hosts, component: Some(&st), lent: Some(&lent), check_only: false };
+						match (&func.result, out.as_slice()) {
+							(None, []) => Ok(JsValue::UNDEFINED),
+							(Some(ty), [v]) => to_js(cx, ty, v),
+							_ => Err(Error::Type(format!("host function {} returned {} values", func.name, out.len()))),
+						}
+					};
+					finish(results(out))
+				});
+				Ok(race_deadline(&state, &promise).into())
+			}
 		}
-		r.map_err(|e| {
-			let err = host_error(&e.to_string());
-			*pending.borrow_mut() = Some(e);
-			err
-		})
 	})
+}
+
+/// The result of a call into a component, waiting for it if the component is async (JSPI).
+async fn settle(r: Result<JsValue, JsValue>) -> Result<JsValue, JsValue> {
+	match r {
+		Ok(v) if v.is_instance_of::<Promise>() => wasm_bindgen_futures::JsFuture::from(v.unchecked_into::<Promise>()).await,
+		other => other,
+	}
 }
 
 /// JavaScript host function `js` as an import of component `id` (whose state is `state`).
 fn js_import(js: &JsHostFn, types: &Types, func: &WitFunc, state: &Object, id: ComponentId) -> JsValue {
 	let caller = if js.with_caller { JsValue::from_f64(id.index() as f64) } else { JsValue::UNDEFINED };
-	host_js(&js.f, &owned_handles(types, func), &escaping_params(types, func), state, &caller)
+	host_js(&js.f, &owned_handles(types, func), &escaping_params(types, func), state, &caller, js.is_async)
 }
 
 fn get(obj: &JsValue, key: &str) -> JsValue {

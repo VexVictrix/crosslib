@@ -84,6 +84,13 @@ export interface ComponentInfo {
 export interface HostFuncOptions {
 	/** Pass the calling component's id before the arguments. */
 	withCaller?: boolean;
+	/**
+	 * `fn` may return a promise, and the component waits for it, suspended (JSPI), while the
+	 * page goes on. Components that import it, and those that import from them, are
+	 * transpiled for JSPI: slower calls, and a browser with JSPI is needed. The component's
+	 * `timeout` covers the wait. What it rejects with traps the component.
+	 */
+	async?: boolean;
 }
 
 /** Loaded components, the host's functions and resource types, and the links between them. */

@@ -91,12 +91,34 @@ pub type HostFn = Arc<dyn Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
 /// A host function that is also told which component called it.
 pub type CallerHostFn = Arc<dyn Fn(ComponentId, &[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
 
+/// What an async host function returns.
+pub type HostFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Val>, String>>>>;
+
+/// An async host function, told which component called it.
+pub type AsyncHostFn = Arc<dyn Fn(ComponentId, Vec<Val>) -> HostFuture + Send + Sync>;
+
+/// A host function defined in Rust.
+#[derive(Clone)]
+pub(crate) enum HostFunc {
+	Sync(CallerHostFn),
+	Async(AsyncHostFn),
+}
+
+#[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
+impl HostFunc {
+	pub(crate) fn is_async(&self) -> bool {
+		matches!(self, HostFunc::Async(_))
+	}
+}
+
 /// A JavaScript host function (JS SDK), and whether it takes the caller's id first.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[derive(Clone)]
 pub(crate) struct JsHostFn {
 	pub(crate) f: js_sys::Function,
 	pub(crate) with_caller: bool,
+	/// Returns a promise, which the guest waits for (JSPI).
+	pub(crate) is_async: bool,
 }
 
 /// Called with a host resource's `rep` when a component drops its last owned handle.
@@ -105,7 +127,7 @@ pub(crate) type DropFn = Arc<dyn Fn(u32) + Send + Sync>;
 /// Everything the host defines for components: functions and resource types, by interface.
 #[derive(Default)]
 pub(crate) struct HostDefs {
-	funcs: BTreeMap<InterfaceName, BTreeMap<String, CallerHostFn>>,
+	funcs: BTreeMap<InterfaceName, BTreeMap<String, HostFunc>>,
 	/// Shared with [`typed::Cx`], so typed handles can find their resource types.
 	resources: typed::ResourceMap,
 	/// Interface -> the name of the component that should provide it (`set_provider`).
@@ -117,7 +139,7 @@ pub(crate) struct HostDefs {
 
 /// One host interface, as seen by an importing component.
 pub(crate) struct HostInterface<'a> {
-	funcs: Option<&'a BTreeMap<String, CallerHostFn>>,
+	funcs: Option<&'a BTreeMap<String, HostFunc>>,
 	resources: Option<BTreeMap<String, ResourceType>>,
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	js_funcs: Option<&'a BTreeMap<String, JsHostFn>>,
@@ -145,7 +167,7 @@ impl HostDefs {
 }
 
 impl HostInterface<'_> {
-	pub(crate) fn func(&self, name: &str) -> Option<CallerHostFn> {
+	pub(crate) fn func(&self, name: &str) -> Option<HostFunc> {
 		self.funcs?.get(name).cloned()
 	}
 
@@ -191,7 +213,9 @@ pub struct Config {
 	/// `None` means unlimited. Running out is [`Error::Timeout`]. Natively it also covers
 	/// guests that sleep or wait in WASI: a wait that would end past the deadline ends the
 	/// call at once. In browsers a guest can't block, and the time is checked every million
-	/// or so instructions. Time spent in host functions counts but isn't interrupted.
+	/// or so instructions. Time spent in host functions counts. A synchronous one isn't
+	/// interrupted, but a wait for an async one ([`Runtime::host_func_async`]) ends at the
+	/// deadline, and the component is then poisoned, as by a trap.
 	pub timeout: Option<std::time::Duration>,
 	/// What the component may import. `None` allows everything. Otherwise each import must
 	/// match a pattern, or loading fails with [`Error::Denied`]:
@@ -307,8 +331,30 @@ impl Runtime {
 		func: &str,
 		f: impl Fn(ComponentId, &[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
 	) -> Result<&mut Self, Error> {
+		self.define(interface, func, HostFunc::Sync(Arc::new(f)))
+	}
+
+	/// Defines an async host function: the guest waits for the future, natively by running
+	/// it to completion on the calling thread, in browsers by suspending the guest (JSPI)
+	/// while the page goes on. `f` is given the calling component's id and the arguments.
+	///
+	/// In browsers a component that imports an async function is transpiled for JSPI, and so
+	/// are components that import from it (see DESIGN.md): their calls are slower, and they
+	/// need a browser with JSPI. Pre-transpiled components can't import async functions.
+	///
+	/// [`Config::timeout`] covers the wait: when the deadline passes first, the call fails
+	/// with [`Error::Timeout`] and the future is dropped (natively) or ignored (in browsers).
+	pub fn host_func_async<F, Fut>(&mut self, interface: &str, func: &str, f: F) -> Result<&mut Self, Error>
+	where
+		F: Fn(ComponentId, Vec<Val>) -> Fut + Send + Sync + 'static,
+		Fut: std::future::Future<Output = Result<Vec<Val>, String>> + 'static,
+	{
+		self.define(interface, func, HostFunc::Async(Arc::new(move |caller, args| Box::pin(f(caller, args)))))
+	}
+
+	fn define(&mut self, interface: &str, func: &str, f: HostFunc) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
-		self.host.funcs.entry(name).or_default().insert(func.to_string(), Arc::new(f));
+		self.host.funcs.entry(name).or_default().insert(func.to_string(), f);
 		Ok(self)
 	}
 
@@ -341,7 +387,7 @@ impl Runtime {
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn host_func_js(&mut self, interface: &str, func: &str, f: js_sys::Function) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
-		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller: false });
+		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller: false, is_async: false });
 		Ok(self)
 	}
 
@@ -349,8 +395,23 @@ impl Runtime {
 	/// component's id (a number, [`ComponentId::index`]) passed before the arguments.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn host_func_js_with_caller(&mut self, interface: &str, func: &str, f: js_sys::Function) -> Result<&mut Self, Error> {
+		self.host_func_js_opts(interface, func, f, true, false)
+	}
+
+	/// Browser only (for the JS SDK): [`host_func_js`](Self::host_func_js) with options:
+	/// `with_caller` passes the calling component's id first; `is_async` means `f` returns a
+	/// promise, which the guest waits for (see [`host_func_async`](Self::host_func_async)).
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub fn host_func_js_opts(
+		&mut self,
+		interface: &str,
+		func: &str,
+		f: js_sys::Function,
+		with_caller: bool,
+		is_async: bool,
+	) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
-		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller: true });
+		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller, is_async });
 		Ok(self)
 	}
 

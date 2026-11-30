@@ -7,7 +7,7 @@
 //! store's proxy table, whose entries hold the owner component's `ResourceAny`. Values are
 //! translated on every cross-component call (see `Mover`).
 
-use crate::{CallerHostFn, ComponentId, Config, DropFn, Error, HostDefs, InterfaceName, Output, Resource, Val};
+use crate::{ComponentId, HostFunc, Config, DropFn, Error, HostDefs, InterfaceName, Output, Resource, Val};
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque},
 	sync::{Arc, Mutex, TryLockError},
@@ -756,7 +756,7 @@ fn output(wasi: &mut wasmtime_wasi::WasiCtxBuilder, out: Output, stderr: bool) -
 
 /// Calls host function `f` for component `id`, whose store is `store`.
 fn call_host(
-	f: &CallerHostFn,
+	f: &HostFunc,
 	store: &mut wasmtime::StoreContextMut<'_, Host>,
 	id: ComponentId,
 	keys: &Keys,
@@ -767,7 +767,13 @@ fn call_host(
 	let mut run = || -> Result<(), Error> {
 		let conv = &mut conv;
 		let args = args.iter().map(|v| conv.lift(v.clone(), &mut *store)).collect::<Result<Vec<_>, _>>()?;
-		let out = f(id, &args).map_err(Error::Host)?;
+		let out = match f {
+			HostFunc::Sync(f) => f(id, &args).map_err(Error::Host)?,
+			HostFunc::Async(f) => {
+				let deadline = store.data().deadline;
+				block_on_until(f(id, args), deadline).ok_or(Error::Timeout)?.map_err(Error::Host)?
+			}
+		};
 		if out.len() != results.len() {
 			return Err(Error::Type(format!("host function returned {} values, expected {}", out.len(), results.len())));
 		}
@@ -782,6 +788,35 @@ fn call_host(
 		held.0.lock().unwrap_or_else(|p| p.into_inner()).take();
 	}
 	r.map_err(wasmtime::Error::new)
+}
+
+/// Runs `fut` to completion on this thread, or gives up (`None`) at `deadline`.
+fn block_on_until<T>(fut: impl std::future::Future<Output = T>, deadline: Option<Instant>) -> Option<T> {
+	use std::task::{Context, Poll, Wake, Waker};
+	struct Unpark(std::thread::Thread);
+	impl Wake for Unpark {
+		fn wake(self: Arc<Self>) {
+			self.0.unpark();
+		}
+	}
+	let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+	let mut cx = Context::from_waker(&waker);
+	let mut fut = std::pin::pin!(fut);
+	loop {
+		if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+			return Some(v);
+		}
+		match deadline {
+			None => std::thread::park(),
+			Some(d) => {
+				let now = Instant::now();
+				if now >= d {
+					return None;
+				}
+				std::thread::park_timeout(d - now);
+			}
+		}
+	}
 }
 
 /// Maps an error from inside a guest call. Errors raised by our own host functions (and by

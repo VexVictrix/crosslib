@@ -20,6 +20,7 @@ with wasm-bindgen behind a JS API, so the linking rules live in one place.
 Runtime::new(Config) -> Result<Runtime>                   // !Send on every target
 rt.host_func("game:api/world@1.0.0", "spawn", |args: &[Val]| -> Result<Vec<Val>, String>)
 rt.host_func_with_caller(iface, "spawn", |caller: ComponentId, args| ..)  // knows who calls
+rt.host_func_async(iface, "load", |caller, args| async { .. })  // guest waits (JSPI in browsers)
 rt.host_resource("game:api/world@1.0.0", "entity", |rep| ..) -> ResourceType  // + host_funcs
                                                           // "[constructor]entity", "[method]entity.x", ...
 ResourceType::own(rep) / ::borrow(rep) -> Val             // handles: Val::Resource(Resource)
@@ -154,8 +155,9 @@ instructions run per call into a component (a runaway guest gets `Error::OutOfFu
 `timeout` limits the wall-clock time per call (`Error::Timeout`). It covers guests that
 loop without a fuel limit and, natively, guests that sleep or wait in WASI, which fuel
 doesn't see (a 3 s sleep under a fuel budget used to hold the host for the full 3 s).
-Time spent in host functions counts but isn't interrupted. A component that trapped is
-poisoned and can only be unloaded.
+Time spent in host functions counts. A synchronous host function isn't interrupted, but
+the wait for an async one ends at the deadline (`Error::Timeout`), and the component is
+poisoned. A component that trapped is poisoned and can only be unloaded.
 
 ## Native
 
@@ -395,6 +397,37 @@ its canonical-ABI implementation and semantics instead of writing our own.
   instances, so the error isn't turned into an err value. The outermost caller then returns
   the pending error. `ComponentExit` maps to `Error::Exit`, and anything else to
   `Error::Trap`.
+- **Async host functions** (`host_func_async`, or a JS host function with `async`) use
+  JSPI (`WebAssembly.Suspending` / `promising`): the guest's stack suspends while the
+  function's promise is pending, and the page goes on.
+  - **Which components are async:** decided at load, before transpiling, since links are
+    fixed then (`async_imports` in `web.rs`). An import is async when it resolves to an
+    async host function, or to anything exported by an async component. Its names go to
+    js-component-bindgen 2.20's `AsyncMode::JavaScriptPromiseIntegration` as
+    `iface#func`, with and without the version (jco matches the component's import name),
+    and as bare names at the top level.
+  - **Exports:** an async component has *every* export made promise-returning (`"*"`).
+    jco works out which exports can actually suspend, but doesn't report it, and a
+    consumer must know before it is transpiled. So everything importing from an async
+    component is async too.
+  - **Cost:** JSPI turns off `perf_sync_fast_path` for that component. Through the JS SDK
+    in Chromium, `add` (no host call) went from 12.6 µs to 15.4 µs per call, and `greet`
+    (one async host call, which suspends) from 17.8 µs to 54.4 µs. Sync components are
+    unaffected.
+  - **Cache:** the set of async imports is part of the transpile cache key, in memory and
+    in IndexedDB. Pre-transpiled components can't import async functions
+    (`Error::Unsupported`), and nor can anything without JSPI.
+  - **Calls:** `callGuarded` keeps a component busy until its promise settles. `through`
+    passes promises between components, and `call` / `call_js` await them (`settle`). The
+    `hosts` table isn't borrowed across that wait.
+  - **Timeouts:** `raceDeadline` races each suspending import (an async host function, or
+    a call into an async provider) against the *importing* component's deadline. If the
+    deadline wins, the call fails with `Error::Timeout`, and the component is marked
+    `poisoned`, so later calls are `Error::Trap`. That matches native, where wasmtime
+    refuses to enter the instance again. A promise settling late is ignored.
+  - **Errors:** jco's suspending wrapper records an error from such an import as a trap,
+    so an async host function's error poisons the component, as natively. The error itself
+    is still reported through `pending` as `Error::Host`.
 - **WASI.** `@bytecodealliance/preview2-shim` 0.32's browser build is loaded with
   `import()` from `set_wasi_shim_url`. The default is a pinned jsDelivr URL, and the tests
   serve a vendored copy. The browser build only uses relative imports, so a plain static
@@ -453,6 +486,8 @@ its canonical-ABI implementation and semantics instead of writing our own.
   - `host_func_js`: the import *is* the host's JS function, wrapped by `hostJs` so a
     throw becomes a host error, and owned host handles passed in are released (the host
     owns them now, as in the Rust path).
+    `hostFunc`'s options map to `host_func_js_opts`: `withCaller` puts the caller's id
+    first, and `async` makes it an async host function (see Web).
   - `host_resource_js`: the drop callback is a JS function.
   - `call_js`: jco values in and out. Arguments are checked against the WIT types first
     (`from_js` in check-only mode), because jco would coerce `"x"` to `0` for a `u32`.
@@ -565,27 +600,12 @@ needs it fails with `Error::Unsupported`. Components that don't need it are unaf
 
 ### Primitives
 
-1. **Async host functions.** A host function may return a promise, and the guest suspends
-   until it settles.
-   - **API:** JS `rt.hostFunc(iface, name, fn, { async: true })`; Rust
-     `host_func_async(iface, name, |args| async { .. })`.
-   - **Native:** the future runs to completion inside the synchronous host call
-     (`block_on`). Guests are synchronous on their own thread there, so the API is the same
-     on every target.
-   - **Transpiling:** whether a component is async is decided at load, since links are fixed
-     then. A component is async when an import resolves to an async host function or to an
-     async provider in the same runtime. Its async imports go to js-component-bindgen 2.20
-     as `AsyncMode::JavaScriptPromiseIntegration` (`iface#func` names). jco works out which
-     core functions can reach them and makes only those exports promise-returning
-     (`inferred_async_exports`), which makes their consumers async in turn.
-   - **Cost:** JSPI turns off `perf_sync_fast_path` for that component (about 2× the JS and
-     2× the time per call). Sync components keep the fast path.
-   - **Cache:** the set of async imports joins the transpile cache key, in memory and in
-     IndexedDB.
-   - **Timeouts:** the library races a suspended host call against the call's deadline and
-     returns `Error::Timeout` (natively, `block_on` gets the same deadline). A timeout poisons
-     the component, as a trap does. The docs change from "time in host functions isn't
-     interrupted" to "is interrupted while the guest is suspended".
+1. **Async host functions** (done). `host_func_async(iface, name, |caller, args| async {..})`
+   in Rust; `hostFunc(iface, name, fn, { async: true })` in the JS SDK. In browsers the
+   guest suspends (JSPI) while the page goes on; natively the future runs to completion on
+   the calling thread, in a small `block_on` that gives up at the call's deadline. A
+   timeout during the wait poisons the component on both backends. The browser details
+   (which components become async, cost, cache key, timeouts) are under Web.
 2. **Nested calls during suspension.** While a call is suspended in an async host function,
    the same runtime accepts nested calls. Without this, forwarding deadlocks: A in runtime 1
    calls B in runtime 2, which calls C back in runtime 1.
@@ -642,7 +662,7 @@ the *provider* owns, and component resources as host function parameters and res
 
 ### Plan
 
-1. Async host functions, `blocking_sleeps`, caller identity (1, 4, 5; 5 is done): the JSPI transpile
+1. Async host functions, `blocking_sleeps`, caller identity (1, 4, 5; 1 and 5 are done): the JSPI transpile
    mode and timeouts while suspended.
 2. Nested calls during suspension (2).
 3. Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe
@@ -689,8 +709,9 @@ runs clippy and rustdoc with warnings denied, the native tests, and the browser 
    defined by the host, and component-defined resources held by the host as `Val`s.
    Component resources also work as host function parameters and results.
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
-5. ✅ Browser limits (metering and memory rewriting). Next: async host functions (JSPI)
-   and nested calls during suspension, so wall-clock timeouts can be enforced by running
+5. ✅ Browser limits (metering and memory rewriting). ✅ Async host functions (JSPI) and
+   host functions told their caller. Next: `blocking_sleeps` and nested calls during
+   suspension, so wall-clock timeouts can be enforced by running
    runtimes in workers (see Worker isolation).
 6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: the SDK in workers,
    `forwardInterface`, and the `worker-groups` recipe (see Worker isolation).

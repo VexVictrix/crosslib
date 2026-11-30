@@ -66,9 +66,10 @@ export class Runtime {
 	/**
 	 * Defines function `name` of host interface `iface` (`""` for top-level imports). With
 	 * `{ withCaller: true }`, `fn` gets the calling component's id before the arguments.
+	 * With `{ async: true }`, `fn` may return a promise, and the component waits for it.
 	 */
 	hostFunc(iface, name, fn, options = {}) {
-		this.#raw.hostFunc(iface, name, fn, Boolean(options.withCaller));
+		this.#raw.hostFunc(iface, name, fn, Boolean(options.withCaller), Boolean(options.async));
 		return this;
 	}
 

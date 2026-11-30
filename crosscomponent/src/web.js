@@ -217,6 +217,8 @@ export function newState(name, fuel, timeout) {
 		timeout,
 		deadline: null,
 		timedOut: false,
+		// Stopped by a timeout while suspended: like a trap, it can only be unloaded.
+		poisoned: false,
 		ticks: [],
 		wrappers: new Map(),
 		owned: new Set(),
@@ -271,20 +273,61 @@ function express(v, target, track) {
 	return v;
 }
 
+function isThenable(v) {
+	return v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
+}
+
+/**
+ * While component `state` waits for promise `p` (an async import: JSPI has suspended it),
+ * fails the wait once the call's deadline passes, as a timeout.
+ */
+export function raceDeadline(state, p) {
+	if (state.deadline === null) return p;
+	return new Promise((resolve, reject) => {
+		const timeUp = () => {
+			state.timedOut = true;
+			state.poisoned = true;
+			const err = new Error(`${state.name} ran out of time`);
+			err.crosscomponentTimeout = true;
+			reject(err);
+		};
+		const left = state.deadline - performance.now();
+		if (left <= 0) {
+			p.then(undefined, () => {});
+			return timeUp();
+		}
+		const timer = setTimeout(timeUp, left);
+		p.then(
+			(v) => (clearTimeout(timer), resolve(v)),
+			(e) => (clearTimeout(timer), reject(e)),
+		);
+	});
+}
+
+/** Whether this engine has JSPI (`WebAssembly.Suspending`). */
+export function hasJspi() {
+	return typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+}
+
 /** Calls `f` (with `self` as `this`) in provider `p` on behalf of consumer `c`. */
 function through(p, c, f, self, args) {
 	const a = args.map((x) => express(x, p, false));
-	let r;
-	try {
-		r = callGuarded(p, (...xs) => Reflect.apply(f, self, xs), a);
-	} catch (e) {
+	const failed = (e) => {
 		if (e && typeof e === "object" && Object.prototype.hasOwnProperty.call(e, "payload")) {
 			const err = new Error(e.message);
 			err.payload = express(e.payload, c, true);
 			throw err;
 		}
 		throw e;
+	};
+	let r;
+	try {
+		r = callGuarded(p, (...xs) => Reflect.apply(f, self, xs), a);
+	} catch (e) {
+		failed(e);
 	}
+	// An async provider: the consumer, transpiled to wait for it, is suspended meanwhile.
+	if (isThenable(r)) return raceDeadline(c, r.then((v) => express(v, c, true), failed));
 	return express(r, c, true);
 }
 
@@ -351,16 +394,33 @@ export function callGuarded(state, f, args) {
 		err.crosscomponentReentrant = state.name;
 		throw err;
 	}
+	if (state.poisoned) throw new Error(`${state.name} was stopped by a timeout and can only be unloaded`);
 	state.busy = true;
 	arm(state);
+	let r;
 	try {
-		return f(...args);
+		r = f(...args);
 	} catch (e) {
+		state.busy = false;
 		markFuel(state, e);
 		throw e;
-	} finally {
-		state.busy = false;
 	}
+	if (!isThenable(r)) {
+		state.busy = false;
+		return r;
+	}
+	// An async export (JSPI): busy until it settles.
+	return Promise.resolve(r).then(
+		(v) => {
+			state.busy = false;
+			return v;
+		},
+		(e) => {
+			state.busy = false;
+			markFuel(state, e);
+			throw e;
+		},
+	);
 }
 
 /** Describes a thrown value: what kind of error it is and its payload or message. */
@@ -581,18 +641,31 @@ export async function cachePut(key, source, imports, core) {
  * The function sees component-defined resources as their owners' objects, as `call_js`
  * returns them, and what it returns is expressed for the component.
  */
-export function hostJs(f, owned, escaping, state, caller) {
+export function hostJs(f, owned, escaping, state, caller, isAsync) {
 	return function (...args) {
 		// Owned host handles passed to the host are the host's now (see `owned_handles`).
 		for (const [i, key] of owned) hostRep(args[i], key, true);
 		args = args.map((x, i) => canonical(x, escaping.includes(i)));
 		// `host_func_js_with_caller`: the calling component's id comes first.
 		if (caller !== undefined) args.unshift(caller);
+		const failed = (e) => {
+			if (e && typeof e === "object" && Object.prototype.hasOwnProperty.call(e, "payload")) throw e;
+			throw hostError(e instanceof Error ? e.message : String(e));
+		};
+		if (isAsync) {
+			// The guest is suspended (JSPI) until this settles, or its deadline passes.
+			let p;
+			try {
+				p = Promise.resolve(f.apply(this, args));
+			} catch (e) {
+				p = Promise.reject(e);
+			}
+			return raceDeadline(state, p.then((v) => express(v, state, true), failed));
+		}
 		try {
 			return express(f.apply(this, args), state, true);
 		} catch (e) {
-			if (e && typeof e === "object" && Object.prototype.hasOwnProperty.call(e, "payload")) throw e;
-			throw hostError(e instanceof Error ? e.message : String(e));
+			failed(e);
 		}
 	};
 }

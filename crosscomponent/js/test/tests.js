@@ -59,6 +59,36 @@ const tests = {
 		eq(seen, [[b, "greeting b"], [a, "greeting a"]], "callers");
 	},
 
+	async "async host functions"() {
+		const rt = await Runtime.create();
+		const events = [];
+		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+		rt.hostFunc(
+			"test:fixtures/log",
+			"log",
+			async (msg) => {
+				events.push(`start ${msg}`);
+				await sleep(30);
+				events.push(`end ${msg}`);
+			},
+			{ async: true },
+		);
+		const p = await rt.load("provider", await wasm("provider"));
+		// The page goes on while the guest waits.
+		const ticking = sleep(5).then(() => events.push("tick"));
+		eq(await rt.call(p, MATH, "greet", ["js"]), "hello, js!", "greet");
+		await ticking;
+		eq(events, ["start greeting js", "tick", "end greeting js"], "events");
+		const c = await rt.load("consumer", await wasm("consumer"));
+		eq(await rt.call(c, "test:fixtures/app", "run"), '42 hello, consumer! (6, 3) Ok(18) Err("empty shape")', "consumer");
+
+		const slow = await Runtime.create({ timeout: 50 });
+		slow.hostFunc("test:fixtures/log", "log", () => new Promise(() => {}), { async: true });
+		const q = await slow.load("provider", await wasm("provider"));
+		await rejects(slow.call(q, MATH, "greet", ["x"]), "Timeout", "never settles");
+		await rejects(slow.call(q, MATH, "add", [1, 2]), "Trap", "after the timeout");
+	},
+
 	async "linking, batches and reload"() {
 		const rt = await Runtime.create();
 		rt.hostFunc("test:fixtures/log", "log", () => {});
