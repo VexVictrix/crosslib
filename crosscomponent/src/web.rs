@@ -43,7 +43,7 @@ extern "C" {
 	) -> Object;
 	fn variadic(f: &JsValue) -> Function;
 	#[wasm_bindgen(js_name = newState)]
-	fn new_state(name: &str, fuel: &JsValue) -> Object;
+	fn new_state(name: &str, fuel: &JsValue, timeout: &JsValue) -> Object;
 	#[wasm_bindgen(js_name = registerClasses)]
 	fn register_classes(iface: &JsValue, state: &Object);
 	#[wasm_bindgen(js_name = linkInterface)]
@@ -335,7 +335,8 @@ impl Runtime {
 		let transpiled = transpiled(name, bytes).await?;
 
 		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
-		let state = new_state(name, &fuel);
+		let timeout = config.timeout.map_or(JsValue::NULL, |t| JsValue::from_f64(t.as_secs_f64() * 1000.0));
+		let state = new_state(name, &fuel, &timeout);
 
 		// Imports, keyed the way the generated code looks them up (unversioned names).
 		let imports = Object::new();
@@ -403,7 +404,7 @@ impl Runtime {
 		}
 
 		// Core modules, rewritten to enforce the fuel and memory limits (see limits.rs).
-		let limits = Limits { fuel: config.fuel, max_memory: config.max_memory };
+		let limits = Limits { fuel: config.fuel, max_memory: config.max_memory, timeout: config.timeout.is_some() };
 		let files = Map::new();
 		for (n, b) in &transpiled.core {
 			let b = limits::apply(b, limits).map_err(|e| Error::Invalid(format!("{name}: {n}: {e}")))?;
@@ -510,6 +511,7 @@ impl Runtime {
 		let text = |k| get(&info, k).as_string().unwrap_or_default();
 		match text("kind").as_str() {
 			"fuel" => Error::OutOfFuel,
+			"timeout" => Error::Timeout,
 			"exit" => Error::Exit(get(&info, "code").as_f64().unwrap_or(1.0) as i32),
 			"reentrant" => Error::Reentrant(text("message")),
 			"host" => Error::Host(describe(e)),

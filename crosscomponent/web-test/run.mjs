@@ -31,7 +31,7 @@ const url = `http://127.0.0.1:${server.address().port}/web-test/index.html?${que
 const browser = await chromium.launch({ args: ["--js-flags=--expose-gc"] });
 const page = await browser.newPage();
 page.on("console", (m) => process.env.VERBOSE && console.log(`[console.${m.type()}] ${m.text()}`));
-page.on("pageerror", (e) => console.log(`[pageerror] ${e}`));
+page.on("pageerror", (e) => console.log(`[pageerror] ${e.stack ?? e}`));
 let failed = false;
 for (const visit of process.argv.includes("--reload") ? ["first visit", "second visit"] : [null]) {
 	await page.goto(url);

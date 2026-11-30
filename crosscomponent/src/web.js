@@ -30,11 +30,27 @@ export async function instantiate(module, files, imports, state) {
 		return cache.get(name);
 	};
 	const instantiateCore = async (m, imp) => {
-		const instance = await WebAssembly.instantiate(m, imp);
+		// Modules with time checks import `crosscomponent.check` (see limits.rs).
+		const holder = {};
+		const check = () => {
+			if (holder.ticks) holder.ticks.value = TICK_INTERVAL;
+			if (state.deadline !== null && performance.now() > state.deadline) {
+				state.timedOut = true;
+				return 1;
+			}
+			return 0;
+		};
+		const instance = await WebAssembly.instantiate(m, { ...(imp ?? {}), crosscomponent: { check } });
 		const fuel = instance.exports["crosscomponent:fuel"];
 		if (fuel) state.fuelGlobals.push(fuel);
+		const ticks = instance.exports["crosscomponent:ticks"];
+		if (ticks) {
+			holder.ticks = ticks;
+			state.ticks.push(ticks);
+		}
 		return instance;
 	};
+	arm(state);
 	try {
 		return await module.instantiate(getCoreModule, imports, instantiateCore);
 	} catch (e) {
@@ -43,13 +59,26 @@ export async function instantiate(module, files, imports, state) {
 	}
 }
 
-/** Marks `e` as caused by running out of fuel if one of `state`'s modules has none left. */
-function markFuel(state, e) {
-	if (e && typeof e === "object" && state.fuelGlobals.some((g) => g.value < 0n)) {
-		try {
-			e.crosscomponentOutOfFuel = true;
-		} catch {}
+/** Instructions between deadline checks (limits.rs `TICK_INTERVAL`). */
+const TICK_INTERVAL = 1000000n;
+
+/** Starts a call into `state`'s component: refuels it and sets its deadline. */
+function arm(state) {
+	if (state.fuel !== null) {
+		for (const g of state.fuelGlobals) g.value = state.fuel;
 	}
+	state.timedOut = false;
+	state.deadline = state.timeout === null ? null : performance.now() + state.timeout;
+	for (const t of state.ticks) t.value = TICK_INTERVAL;
+}
+
+/** Marks `e` as caused by running out of time or fuel, if that's why `state`'s component stopped. */
+function markFuel(state, e) {
+	if (!e || typeof e !== "object") return;
+	try {
+		if (state.timedOut) e.crosscomponentTimeout = true;
+		else if (state.fuelGlobals.some((g) => g.value < 0n)) e.crosscomponentOutOfFuel = true;
+	} catch {}
 }
 
 function stream(mode, sink, log) {
@@ -87,6 +116,7 @@ function stream(mode, sink, log) {
  * that jco's generated code looks up.
  */
 export function wasiImports(shim, args, env, stdoutMode, stdoutSink, stderrMode, stderrSink) {
+	quietBlock(shim);
 	const cli = shim.cli.createCli({
 		arguments: args,
 		environment: Object.fromEntries(env),
@@ -141,6 +171,22 @@ export function wasiImports(shim, args, env, stdoutMode, stdoutSink, stderrMode,
 	return obj;
 }
 
+/**
+ * Bindings here are synchronous, so a guest's `pollable.block()` can't wait: the shim's
+ * promise from it is ignored, and its race with the pollable's disposal later rejects
+ * unhandled ("pollable has been disposed"). Since nothing can await it, `block` only checks
+ * the pollable (as the shim does) and creates no promise to wait on. Once per shim.
+ */
+function quietBlock(shim) {
+	const proto = shim.io?.poll?.Pollable?.prototype;
+	if (!proto || proto.block?.crosscomponentSync) return;
+	proto.block = function () {
+		this.ready(); // throws if the pollable was disposed
+		return Promise.resolve();
+	};
+	proto.block.crosscomponentSync = true;
+}
+
 /** A JS function that passes its arguments to `f` as one array. */
 export function variadic(f) {
 	return (...args) => f(args);
@@ -162,8 +208,20 @@ const REAL = new WeakMap();
 /** Exported resource class -> the state of the component that owns it. */
 const CLASS_OWNER = new WeakMap();
 
-export function newState(name, fuel) {
-	return { name, busy: false, fuel, fuelGlobals: [], wrappers: new Map(), owned: new Set(), prune: 64 };
+export function newState(name, fuel, timeout) {
+	return {
+		name,
+		busy: false,
+		fuel,
+		fuelGlobals: [],
+		timeout,
+		deadline: null,
+		timedOut: false,
+		ticks: [],
+		wrappers: new Map(),
+		owned: new Set(),
+		prune: 64,
+	};
 }
 
 /** Records the resource classes `state`'s component exports (keys starting upper-case). */
@@ -294,9 +352,7 @@ export function callGuarded(state, f, args) {
 		throw err;
 	}
 	state.busy = true;
-	if (state.fuel !== null) {
-		for (const g of state.fuelGlobals) g.value = state.fuel;
-	}
+	arm(state);
 	try {
 		return f(...args);
 	} catch (e) {
@@ -311,6 +367,7 @@ export function callGuarded(state, f, args) {
 export function classifyError(e) {
 	if (e && typeof e === "object") {
 		if (Object.prototype.hasOwnProperty.call(e, "payload")) return { kind: "component", payload: e.payload };
+		if (e.crosscomponentTimeout) return { kind: "timeout" };
 		if (e.crosscomponentOutOfFuel) return { kind: "fuel" };
 		if (e.crosscomponentHost) return { kind: "host" };
 		if (e.crosscomponentReentrant) return { kind: "reentrant", message: e.crosscomponentReentrant };

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Fixture name -> component bytes (see fixtures/).
 pub type Fixtures = HashMap<&'static str, Vec<u8>>;
-pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user", "toplevel"];
+pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user", "toplevel", "sleeper"];
 
 macro_rules! ensure {
 	($cond:expr, $($msg:tt)+) => {
@@ -595,6 +595,41 @@ pub async fn load_order_and_reload(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// `Config::timeout`: a runaway loop with no fuel limit stops at the deadline, a guest
+/// that sleeps can't hold the host, and the deadline is per call.
+pub async fn timeout(f: &Fixtures) -> Result {
+	use std::time::Duration;
+	let quick = Config { timeout: Some(Duration::from_millis(200)), ..Config::default() };
+	let mut rt = Runtime::new(quick.clone()).unwrap();
+	let id = ok!(rt.load("spin", &f["spin"]).await);
+	let err = rt.call(id, "test:fixtures/app", "run", &[]).await.err();
+	ensure!(matches!(err, Some(Error::Timeout)), "spin: {err:?}");
+
+	// Natively a sleep past the deadline ends the call at once. In browsers a guest can't
+	// block (its sleep returns at once), so it simply finishes.
+	let id = ok!(rt.load("sleeper", &f["sleeper"]).await);
+	#[cfg(not(target_family = "wasm"))]
+	let started = std::time::Instant::now();
+	let r = rt.call(id, "test:fixtures/app", "run", &[]).await;
+	if cfg!(target_family = "wasm") {
+		ensure!(matches!(r, Ok(_) | Err(Error::Timeout)), "sleeper: {r:?}");
+	} else {
+		ensure!(matches!(r, Err(Error::Timeout)), "sleeper: {r:?}");
+	}
+	#[cfg(not(target_family = "wasm"))]
+	ensure!(started.elapsed() < Duration::from_secs(5), "sleeper held the host for {:?}", started.elapsed());
+
+	// Each call gets the whole timeout, also calls from one component into another.
+	let mut rt = runtime(true);
+	let config = Config { timeout: Some(Duration::from_secs(2)), ..capture() };
+	ok!(rt.load_with("provider", &f["provider"], config.clone()).await);
+	let c = ok!(rt.load_with("consumer", &f["consumer"], config).await);
+	for _ in 0..20 {
+		ok!(rt.call(c, "test:fixtures/app", "run", &[]).await);
+	}
+	Ok(())
+}
+
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
 	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
 		Ok([Val::U32(n)]) => Ok(*n),
@@ -622,5 +657,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("top_level_functions", top_level_functions(f).await),
 		("inspect_and_permissions", inspect_and_permissions(f).await),
 		("load_order_and_reload", load_order_and_reload(f).await),
+		("timeout", timeout(f).await),
 	]
 }

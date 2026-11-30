@@ -141,6 +141,12 @@ pub struct Config {
 	pub fuel: Option<u64>,
 	/// Maximum bytes of linear memory per memory. `None` means unlimited.
 	pub max_memory: Option<usize>,
+	/// Wall-clock time allowed for each call into the component, including instantiation.
+	/// `None` means unlimited. Running out is [`Error::Timeout`]. Natively it also covers
+	/// guests that sleep or wait in WASI: a wait that would end past the deadline ends the
+	/// call at once. In browsers a guest can't block, and the time is checked every million
+	/// or so instructions. Time spent in host functions counts but isn't interrupted.
+	pub timeout: Option<std::time::Duration>,
 	/// What the component may import. `None` allows everything. Otherwise each import must
 	/// match a pattern, or loading fails with [`Error::Denied`]:
 	///
@@ -163,6 +169,7 @@ impl Default for Config {
 			stderr: Output::Discard,
 			fuel: None,
 			max_memory: Some(64 << 20),
+			timeout: None,
 			allow_imports: None,
 		}
 	}
@@ -589,6 +596,8 @@ pub enum Error {
 	Trap(String),
 	/// The guest used up its fuel.
 	OutOfFuel,
+	/// The call took longer than [`Config::timeout`].
+	Timeout,
 	/// The guest called back into a component that is already running.
 	Reentrant(String),
 	/// A WASI command exited with a non-zero status.
@@ -612,6 +621,7 @@ impl fmt::Display for Error {
 			Error::Type(m) => write!(f, "type mismatch: {m}"),
 			Error::Trap(m) => write!(f, "guest trapped: {m}"),
 			Error::OutOfFuel => write!(f, "guest ran out of fuel"),
+			Error::Timeout => write!(f, "guest ran out of time"),
 			Error::Reentrant(m) => write!(f, "reentrant call into {m}"),
 			Error::Exit(code) => write!(f, "exited with status {code}"),
 			Error::Host(m) => write!(f, "host function failed: {m}"),

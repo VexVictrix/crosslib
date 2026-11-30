@@ -36,7 +36,7 @@ set_wasi_shim_url(url)                                    // browser: where WASI
 set_jco_runtime_url(Some(url))                            // browser: share jco's runtime (opt-in)
 bindgen!({ path: "wit", world: "w" })                     // typed bindings (below)
 Val                                                       // dynamic component-model values
-Config { args, env, stdout, stderr, fuel, max_memory, allow_imports }  // default: nothing granted
+Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports }  // default: nothing granted
 ```
 
 ## Linking rules (same on every backend)
@@ -133,7 +133,11 @@ Config { args, env, stdout, stderr, fuel, max_memory, allow_imports }  // defaul
 Default `Config`: no arguments, environment, preopened directories or network; stdout and
 stderr are discarded; memory is capped at 64 MiB per linear memory. `fuel` limits the
 instructions run per call into a component (a runaway guest gets `Error::OutOfFuel`).
-A component that trapped is poisoned and can only be unloaded.
+`timeout` limits the wall-clock time per call (`Error::Timeout`). It covers guests that
+loop without a fuel limit and, natively, guests that sleep or wait in WASI, which fuel
+doesn't see (a 3 s sleep under a fuel budget used to hold the host for the full 3 s).
+Time spent in host functions counts but isn't interrupted. A component that trapped is
+poisoned and can only be unloaded.
 
 ## Native
 
@@ -184,6 +188,19 @@ A component that trapped is poisoned and can only be unloaded.
 - WASI is `wasmtime_wasi::p2::add_to_linker_sync` with a `WasiCtx` built from `Config`
   (sockets are denied by default; no address passes the default check).
 - Fuel is always enabled on the engine; `fuel: None` means `u64::MAX` per call.
+- **Timeout:**
+  - **Epochs:** epoch interruption is always enabled. A thread per runtime advances the
+    engine's epoch every 5 ms (`Ticker`), and each call sets its store's epoch deadline
+    in ticks (`arm`). Running past it traps with `Trap::Interrupt`, which maps to
+    `Error::Timeout`.
+  - **Sleeps:** epochs only interrupt wasm, not a guest blocked in a WASI host call. So
+    the linker shadows `wasi:clocks/monotonic-clock`'s `subscribe-duration` and
+    `subscribe-instant`. A sleep that would end past the call's deadline traps with
+    `Trap::Interrupt` at once; shorter sleeps work as usual. Each store gets its own
+    monotonic clock (`Clock`), so `subscribe-instant` can compute the wait.
+  - **Version check:** the shadowed instance name pins wasmtime-wasi's interface version
+    (`MONOTONIC_CLOCK`). The timeout scenario's sleeping guest fails if that ever stops
+    matching.
 - The calls are synchronous inside `async fn`s. wasmtime-wasi drives its own Tokio, so don't
   call from a current-thread Tokio runtime.
 
@@ -337,11 +354,24 @@ its canonical-ABI implementation and semantics instead of writing our own.
     run's length is subtracted, and the module hits `unreachable` once the global goes
     negative. A run ends at any block, loop, if/else, branch, call or return, so every
     loop iteration and every call is charged.
+  - **Time:** a second counter, `crosscomponent:ticks`, is charged at the same points.
+    When it goes negative the module calls an imported `crosscomponent.check()`, which
+    resets the counter to a million and returns 1 once `performance.now()` is past the
+    call's deadline; the module then hits `unreachable`. The import comes after the
+    module's other imported functions, so its own functions move up by one. `Reencode`'s
+    `function_index` hook renumbers every call, export, element and start.
+  - **Sleeps:** a guest can't block in a browser. Its `pollable.block()` returns at once,
+    so a sleep ends early instead of holding the page. `web.js` replaces the shim's
+    `block` with a check that creates no promise: in synchronous bindings nothing can
+    await it, and the shim's own promise rejected unhandled once the guest dropped the
+    pollable.
 
-  A custom `instantiateCore` collects each module's fuel global. `callGuarded` refills
+  A custom `instantiateCore` collects each module's fuel global and tick counter, and
+  supplies its `check`. `callGuarded` refills
   them before every call into the component, including calls from other components, so
-  the budget is per call, as natively. When a trap leaves a global negative, the error
-  is tagged and becomes `Error::OutOfFuel`.
+  the budget is per call, as natively, and sets the call's deadline. When a trap follows
+  a failed `check`, the error is tagged and becomes `Error::Timeout`. When it leaves a fuel
+  global negative, it becomes `Error::OutOfFuel`.
 
   Differences from native:
   - fuel is counted per core module rather than per store;

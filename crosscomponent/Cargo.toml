@@ -25,6 +25,8 @@ wasmparser = { version = "0.263", default-features = false, features = ["std", "
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 wasmtime = "51"
 wasmtime-wasi = "51"
+# Timers for WASI sleeps cut short at Config::timeout (wasmtime-wasi runs them on Tokio).
+tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 # The Rust core of jco: transpiles components to JavaScript + core modules in-process.

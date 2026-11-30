@@ -15,11 +15,15 @@ use std::{
 use wasmtime::{
 	AsContextMut, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap,
 	component::{
-		Component, Func, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType, Val as WVal,
+		Component, Func, Instance, Linker, Resource as WResource, ResourceAny, ResourceDynamic, ResourceType, Val as WVal,
 		types::ComponentItem,
 	},
 };
-use wasmtime_wasi::{I32Exit, ResourceTable, WasiCtx, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe};
+use std::time::{Duration, Instant};
+use wasmtime_wasi::{
+	HostMonotonicClock, I32Exit, ResourceTable, WasiCtx, WasiCtxView, WasiView,
+	p2::{DynPollable, Pollable, pipe::MemoryOutputPipe},
+};
 
 /// Captured output is capped at this many bytes per stream.
 const CAPTURE_LIMIT: usize = 1 << 20;
@@ -34,9 +38,26 @@ struct Host {
 	/// Owned handles to host resources in this store: (key, rep) -> count. Dropped when
 	/// the component is unloaded.
 	held: HashMap<(u32, u32), u32>,
+	/// Where this store's WASI monotonic clock counts from.
+	started: Instant,
+	/// When the current call runs out of time (`Config::timeout`).
+	deadline: Option<Instant>,
 }
 
 impl Host {
+	/// A WASI pollable that is ready after `wait`. A wait that would end after the current
+	/// call's deadline stops the call now, as a timeout: the guest couldn't finish in time.
+	fn sleep(&mut self, wait: Duration) -> wasmtime::Result<WResource<DynPollable>> {
+		if let Some(d) = self.deadline
+			&& Instant::now() + wait > d
+		{
+			return Err(wasmtime::Error::new(Trap::Interrupt));
+		}
+		let until = tokio::time::Instant::now() + wait;
+		let sleep = self.table.push(Sleep(until))?;
+		wasmtime_wasi::p2::subscribe(&mut self.table, sleep)
+	}
+
 	fn insert_proxy(&mut self, h: Handle) -> u32 {
 		self.next_rep = self.next_rep.wrapping_add(1);
 		while self.proxies.contains_key(&self.next_rep) {
@@ -253,6 +274,72 @@ impl WasiView for Host {
 	}
 }
 
+/// WASI's monotonic clock for one store: nanoseconds since the store was created.
+struct Clock(Instant);
+
+impl HostMonotonicClock for Clock {
+	fn resolution(&self) -> u64 {
+		1
+	}
+
+	fn now(&self) -> u64 {
+		self.0.elapsed().as_nanos() as u64
+	}
+}
+
+/// A WASI sleep (`subscribe-duration` / `subscribe-instant`) that ends at `.0`.
+struct Sleep(tokio::time::Instant);
+
+#[wasmtime_wasi::async_trait]
+impl Pollable for Sleep {
+	async fn ready(&mut self) {
+		tokio::time::sleep_until(self.0).await;
+	}
+}
+
+/// The version of `wasi:clocks/monotonic-clock` wasmtime-wasi defines, whose subscribe
+/// functions are replaced so that a sleep past the call's deadline ends the call. If it changes, the
+/// timeout scenario's sleeping guest fails.
+const MONOTONIC_CLOCK: &str = "wasi:clocks/monotonic-clock@0.2.12";
+
+/// How often the epoch advances; `Config::timeout` is counted in these ticks.
+const TICK: Duration = Duration::from_millis(5);
+
+/// Advances the engine's epoch every `TICK` until dropped.
+struct Ticker(Arc<std::sync::atomic::AtomicBool>);
+
+impl Ticker {
+	fn start(engine: Engine) -> Self {
+		let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let flag = stop.clone();
+		std::thread::Builder::new()
+			.name("crosscomponent-epoch".into())
+			.spawn(move || {
+				while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+					std::thread::sleep(TICK);
+					engine.increment_epoch();
+				}
+			})
+			.expect("start the epoch thread");
+		Ticker(stop)
+	}
+}
+
+impl Drop for Ticker {
+	fn drop(&mut self) {
+		self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+/// Sets a store's fuel and deadline before a call from outside.
+fn arm(store: &mut Store<Host>, fuel: Option<u64>, timeout: Option<Duration>) -> Result<(), Error> {
+	store.set_fuel(fuel.unwrap_or(u64::MAX)).map_err(|e| Error::Invalid(e.to_string()))?;
+	let ticks = timeout.map_or(u64::MAX / 2, |t| (t.as_nanos() / TICK.as_nanos()) as u64 + 1);
+	store.set_epoch_deadline(ticks);
+	store.data_mut().deadline = timeout.map(|t| Instant::now() + t);
+	Ok(())
+}
+
 /// A component's store and instance. Locked for the duration of each call into it, which
 /// is also how reentrant calls are detected.
 struct Slot {
@@ -260,12 +347,13 @@ struct Slot {
 	store: Store<Host>,
 	instance: Instance,
 	fuel: Option<u64>,
+	timeout: Option<Duration>,
 }
 
 impl Slot {
-	/// Refuels the store before a call from outside.
+	/// Refuels the store and resets its deadline before a call from outside.
 	fn enter(&mut self) -> Result<(), Error> {
-		self.store.set_fuel(self.fuel.unwrap_or(u64::MAX)).map_err(|e| Error::Invalid(e.to_string()))
+		arm(&mut self.store, self.fuel, self.timeout)
 	}
 
 	fn call(&mut self, func: Func, args: &[WVal], results: &mut [WVal]) -> Result<(), Error> {
@@ -302,6 +390,7 @@ pub struct Runtime {
 	keys: Keys,
 	/// Recently compiled components by hash of their bytes, newest last.
 	compiled: VecDeque<(String, Component)>,
+	_ticker: Ticker,
 }
 
 /// How many compiled components a runtime keeps.
@@ -311,8 +400,10 @@ impl Runtime {
 	pub fn new(config: Config) -> Result<Self, Error> {
 		let mut c = wasmtime::Config::new();
 		c.consume_fuel(true);
+		c.epoch_interruption(true);
 		let engine = Engine::new(&c).map_err(|e| Error::Invalid(e.to_string()))?;
-		Ok(Self { engine, config, components: BTreeMap::new(), next_id: 0, keys: Keys::default(), compiled: VecDeque::new() })
+		let ticker = Ticker::start(engine.clone());
+		Ok(Self { engine, config, components: BTreeMap::new(), next_id: 0, keys: Keys::default(), compiled: VecDeque::new(), _ticker: ticker })
 	}
 
 	pub fn config(&self) -> &Config {
@@ -333,6 +424,22 @@ impl Runtime {
 
 		let mut linker = Linker::<Host>::new(&self.engine);
 		wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| Error::Invalid(e.to_string()))?;
+		// Sleeps past the call's deadline end it (see `Host::sleep`).
+		linker.allow_shadowing(true);
+		let mut clock = linker.instance(MONOTONIC_CLOCK).map_err(|e| Error::Invalid(e.to_string()))?;
+		clock
+			.func_wrap("subscribe-duration", |mut store: wasmtime::StoreContextMut<'_, Host>, (ns,): (u64,)| {
+				Ok((store.data_mut().sleep(Duration::from_nanos(ns))?,))
+			})
+			.and_then(|_| {
+				clock.func_wrap("subscribe-instant", |mut store: wasmtime::StoreContextMut<'_, Host>, (when,): (u64,)| {
+					let host = store.data_mut();
+					let now = host.started.elapsed().as_nanos() as u64;
+					Ok((host.sleep(Duration::from_nanos(when.saturating_sub(now)))?,))
+				})
+			})
+			.map_err(|e| Error::Invalid(e.to_string()))?;
+		linker.allow_shadowing(false);
 
 		let mut deps = Vec::new();
 		for (import, item) in ty.imports(&self.engine) {
@@ -427,7 +534,9 @@ impl Runtime {
 			}
 		}
 
+		let started = Instant::now();
 		let mut wasi = WasiCtx::builder();
+		wasi.monotonic_clock(Clock(started));
 		wasi.args(&config.args);
 		for (k, v) in &config.env {
 			wasi.env(k, v);
@@ -446,10 +555,13 @@ impl Runtime {
 			proxies: HashMap::new(),
 			next_rep: 0,
 			held: HashMap::new(),
+			started,
+			deadline: None,
 		};
 		let mut store = Store::new(&self.engine, host);
 		store.limiter(|h| &mut h.limits);
-		store.set_fuel(config.fuel.unwrap_or(u64::MAX)).map_err(|e| Error::Invalid(e.to_string()))?;
+		store.epoch_deadline_trap();
+		arm(&mut store, config.fuel, config.timeout)?;
 		let instance = linker.instantiate(&mut store, &component).map_err(|e| guest_error(name, e))?;
 
 		let exports = ty
@@ -461,7 +573,7 @@ impl Runtime {
 		if fixed_id.is_none() {
 			self.next_id += 1;
 		}
-		let slot = Arc::new(Mutex::new(Slot { name: name.to_string(), store, instance, fuel: config.fuel }));
+		let slot = Arc::new(Mutex::new(Slot { name: name.to_string(), store, instance, fuel: config.fuel, timeout: config.timeout }));
 		self.components.insert(id, Loaded { name: name.to_string(), slot, exports, deps, stdout, stderr });
 		Ok(id)
 	}
@@ -659,6 +771,9 @@ fn guest_error(name: &str, e: wasmtime::Error) -> Error {
 	}
 	if e.downcast_ref::<Trap>() == Some(&Trap::OutOfFuel) {
 		return Error::OutOfFuel;
+	}
+	if e.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+		return Error::Timeout;
 	}
 	match e.downcast::<Error>() {
 		Ok(inner) => inner,
