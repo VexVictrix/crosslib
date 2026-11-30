@@ -476,6 +476,106 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
 `tests/bindgen.rs` compiles bindings for a WIT file with every supported type
 (`tests/wit/kitchen.wit`) and checks their conversions.
 
+## Worker isolation (planned)
+
+Not implemented yet. The goal: wall-clock timeouts that can stop any guest, and pages that
+stay responsive while components run. In browsers that needs workers, because only
+`worker.terminate()` stops a guest the tick check can't reach.
+
+**Approach: primitives in the library, orchestration in the consumer.** A *group* is just a
+`Runtime` in a dedicated worker. The SDK already uses only what a module worker has
+(`import()` of Blob URLs, IndexedDB, `performance.now`). Placement, transport, termination,
+restarts, linking across workers and concurrency are left to the consumer, shown by a recipe.
+The library adds only what needs its internals: transpiling with JSPI and suspending guests.
+
+JSPI (`WebAssembly.Suspending` / `WebAssembly.promising`) is Baseline 2026: Chrome and Edge
+137, Firefox 153, Safari 27, Node.js 25. On an engine without it, loading a component that
+needs it fails with `Error::Unsupported`. Components that don't need it are unaffected.
+
+### Primitives
+
+1. **Async host functions.** A host function may return a promise, and the guest suspends
+   until it settles.
+   - **API:** JS `rt.hostFunc(iface, name, fn, { async: true })`; Rust
+     `host_func_async(iface, name, |args| async { .. })`.
+   - **Native:** the future runs to completion inside the synchronous host call
+     (`block_on`). Guests are synchronous on their own thread there, so the API is the same
+     on every target.
+   - **Transpiling:** whether a component is async is decided at load, since links are fixed
+     then. A component is async when an import resolves to an async host function or to an
+     async provider in the same runtime. Its async imports go to js-component-bindgen 2.20
+     as `AsyncMode::JavaScriptPromiseIntegration` (`iface#func` names). jco works out which
+     core functions can reach them and makes only those exports promise-returning
+     (`inferred_async_exports`), which makes their consumers async in turn.
+   - **Cost:** JSPI turns off `perf_sync_fast_path` for that component (about 2× the JS and
+     2× the time per call). Sync components keep the fast path.
+   - **Cache:** the set of async imports joins the transpile cache key, in memory and in
+     IndexedDB.
+   - **Timeouts:** the library races a suspended host call against the call's deadline and
+     returns `Error::Timeout` (natively, `block_on` gets the same deadline). A timeout poisons
+     the component, as a trap does. The docs change from "time in host functions isn't
+     interrupted" to "is interrupted while the guest is suspended".
+2. **Nested calls during suspension.** While a call is suspended in an async host function,
+   the same runtime accepts nested calls. Without this, forwarding deadlocks: A in runtime 1
+   calls B in runtime 2, which calls C back in runtime 1.
+   - **Reentrancy:** a call into a component on the suspended stack is `Error::Reentrant`;
+     other components run normally.
+   - **API:** a cloneable `rt.caller()` (`&self`, its state behind `Rc`/`RefCell`) usable
+     inside a host function's future, or `call` moving to `&self`. The SDK's mutex lets these
+     calls through instead of throwing `Busy`.
+   - **Out of scope:** overlapping top-level calls. Those stay serial.
+3. **Interface signatures.** `inspect`, or `rt.export_signature(id, iface)`, also lists each
+   interface's functions (WIT names, parameter and result types) and resource types, so
+   consumers can forward an interface generically. A helper does the common case:
+   `rt.forwardInterface(iface, sig, (func, args) => ..)` registers an async host function for
+   each function.
+4. **Real sleeps.** `Config::blocking_sleeps` makes `wasi:io/poll`'s `block` / `poll`
+   suspending imports that wait on a timer, capped at the call's deadline. It's off by
+   default, keeping today's early return. Consumers can't do this themselves, because
+   `wasi:*` is always the runtime's own.
+5. **The caller's identity.** Host functions can receive the calling `ComponentId`
+   (`host_func_with_caller`, or a `cx` argument in the SDK), for routing, call chains and
+   permissions.
+6. **The SDK in workers.**
+   - **Sharing the module:** `initialize()` accepts a `WebAssembly.Module`, so the main thread
+     compiles the SDK once and posts it to each worker.
+   - **Cache:** the IndexedDB transpile cache is already shared, since it's per origin.
+   - **Later:** a build without the transpiler, with `transpile` / `loadTranspiled`
+     (roadmap 2).
+   - **Tests:** `js/test` runs the SDK inside a module worker.
+
+### Left to the consumer
+
+| Concern | How, with which primitive |
+|---|---|
+| **Placement** (one runtime, one per component, groups) | a `Runtime` per worker (6) |
+| **Transport** | JSPI over `postMessage` (1). A SharedArrayBuffer + `Atomics.wait` transport already works with sync host functions, if the page is cross-origin isolated (COOP/COEP). |
+| **Hub vs direct `MessagePort`s** | their choice (1, 2) |
+| **Values** | jco values through `call_js` / `host_func_js`; they structured-clone as they are |
+| **Host resources** | `host_resource` on the receiving side, with the consumer's token as `rep` |
+| **Component resources** | a `host_resource` proxy on the consumer's side, `Held` objects in a table on the owner's side (3) |
+| **Running guests past the deadline** | a watchdog and `worker.terminate()`. The in-guest tick check still runs inside the worker. |
+| **Poisoning and restart** | a terminated worker takes its runtime with it. Restarting means a new worker, loading the bytes again and re-forwarding. |
+| **Linking across workers** | forwarding host functions (1–3). Host interfaces already take priority over components. |
+| **Reentrancy across runtimes** | the chain (component ids) carried in the consumer's messages (5) |
+| **Concurrency** | One chain at a time per cluster of linked runtimes, one lock each: deterministic and easy. A wait-for graph gives more parallelism but fails nondeterministically; documented as such and not recommended. |
+
+**What forwarding can't express:** the cases rule 12 lists. Proxies cover resources the
+*provider* owns, but a component still can't pass its own resources to an interface it
+imports.
+
+### Plan
+
+1. Async host functions, `blocking_sleeps`, caller identity (1, 4, 5): the JSPI transpile
+   mode and timeouts while suspended.
+2. Nested calls during suspension (2).
+3. Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe
+   `js/examples/worker-groups`: a group per worker, a watchdog, restarts and forwarding
+   between groups through a main-thread hub. The recipe doubles as the test.
+
+If consumers all end up copying the recipe, it can become an optional module later without
+changing the core.
+
 ## Constraints that shape it
 
 - **`Runtime` is `!Send` everywhere,** because in the browser it holds JS objects. It's
@@ -497,8 +597,9 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
    defined by the host, and component-defined resources held by the host as `Val`s.
    Next: component resources in host functions.
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
-5. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
-   runtime, for wall-clock timeouts.
-6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: publishing, and worker-isolated
-   runtimes (groups of components called asynchronously).
+5. ✅ Browser limits (metering and memory rewriting). Next: async host functions (JSPI)
+   and nested calls during suspension, so wall-clock timeouts can be enforced by running
+   runtimes in workers (see Worker isolation).
+6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: publishing, the SDK in
+   workers, `forwardInterface`, and the `worker-groups` recipe (see Worker isolation).
 7. Component-model async / WASI 0.3.
