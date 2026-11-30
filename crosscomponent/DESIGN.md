@@ -28,6 +28,7 @@ rt.unload(id)                                             // Err(InUse) if other
 rt.unload_with_dependents(id) -> Vec<ComponentId>         // dependents first
 rt.components(), rt.exports(id), rt.dependencies(id), rt.stdout(id), rt.stderr(id)
 set_wasi_shim_url(url)                                    // browser: where WASI comes from
+set_jco_runtime_url(Some(url))                            // browser: share jco's runtime (opt-in)
 bindgen!({ path: "wit", world: "w" })                     // typed bindings (below)
 Val                                                       // dynamic component-model values
 Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing granted
@@ -105,6 +106,9 @@ A component that trapped is poisoned and can only be unloaded.
 
 - One `wasmtime::Store` per component, so unloading a component frees it. The store and
   instance sit in an `Arc<Mutex<Slot>>`.
+- **Compile cache:** each runtime keeps the last 32 compiled `Component`s, keyed by a
+  hash of their bytes, so loading the same component again skips Cranelift. For the
+  provider fixture (release build), a load drops from about 34 ms to about 0.2 ms.
 - An import provided by another component is defined with `Linker::func_new`: a closure
   that locks the provider's slot, refuels it, and calls the provider's `Func` with the same
   `wasmtime::component::Val`s. Without resources, values are plain data, so they can move
@@ -164,8 +168,29 @@ its canonical-ABI implementation and semantics instead of writing our own.
   needs no JS tooling or CDN for this step.
   - **Size:** the test harness is 9.4 MB of wasm, 1.6 MB gzipped, and the transpiler is
     most of it.
-  - **Transpiled glue:** about 300 KB of JS per component, parsed each time a component is
-    loaded.
+  - **Fast path:** transpiling uses `perf_sync_fast_path`, which skips per-call task
+    bookkeeping in components where nothing can observe it (one instance, no async). It
+    halves the generated JS (provider fixture: 308 KB to 140 KB) and the time per call
+    (14 µs to 6.5 µs for `add`).
+  - **Transpile cache:** the last 32 transpiled components are kept per thread, keyed by
+    a hash of their bytes and the runtime URL. Each entry holds the imported JS module and
+    the raw core modules. A repeat load skips transpiling and the JS import, and only
+    applies its limits and instantiates: about 4 ms instead of 28 ms for the provider
+    fixture. Sharing the module is safe because the generated code keeps all its state
+    inside `instantiate`. The `same_component_twice` scenario checks that instances keep
+    separate state and traps.
+  - **Shared jco runtime (opt-in):** with `set_jco_runtime_url`, generated code imports
+    `@bytecodealliance/jco-cm-runtime` (0.0.3, experimental) from that URL instead of
+    bundling it (`cm_runtime_es_module`, plus `cm_runtime_sync_imports`).
+    - **Smaller output:** the generated JS shrinks to about 79 KB.
+    - **Cost:** the first load fetches the runtime's files (about 15 ms more against a
+      local server).
+    - **When it helps:** with the cache, repeat loads gain nothing more. It pays off only
+      when loading many *different* components.
+
+    Off by default.
+  - **First load:** about 120 ms for the provider fixture, including importing the WASI
+    shim.
 - **Types.** The component's WIT is decoded with `wit-parser` 0.259 (the version
   js-component-bindgen uses), so converting between `Val` and JS follows the declared types:
   a JS number becomes a `u32`, `f32` and so on according to the signature.
@@ -332,8 +357,10 @@ web-test/build.sh
 node web-test/run.mjs
 ```
 
-`build.sh` builds the fixtures, runs wasm-bindgen 0.2.130 and vendors the shim. Every
-scenario runs on both backends, `typed_bindings` included. `web-test` adds a browser-only
+`build.sh` builds the fixtures, runs wasm-bindgen 0.2.130, and vendors the shim and jco's
+runtime. Every scenario runs on both backends, `typed_bindings` included.
+`run.mjs --runtime` runs them with the shared jco runtime, and `run.mjs --bench` times
+loads and calls instead. `web-test` adds a browser-only
 check that unloaded host handles are collected (Chromium with `--expose-gc`).
 `tests/bindgen.rs` compiles bindings for a WIT file with every supported type
 (`tests/wit/kitchen.wit`) and checks their conversions.
@@ -352,8 +379,9 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
 
 1. ✅ Native backend, dynamic linking, unloading, sandbox config, fixtures + tests.
 2. ✅ Web backend (jco transpiler in-process + preview2-shim), same scenarios in Chromium.
-   Next: a feature to drop the transpiler for hosts that ship pre-transpiled components,
-   and caching transpiled output.
+   Transpiling uses the fast path, results are cached, and a shared jco runtime is
+   opt-in. Next: a feature to drop the transpiler for hosts that ship pre-transpiled
+   components, and persisting the transpile cache (IndexedDB) across page loads.
 3. ✅ Resources across components (proxies natively, wrappers in browsers), resources
    defined by the host, and component-defined resources held by the host as `Val`s.
    Next: component resources in host functions.

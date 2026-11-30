@@ -301,13 +301,17 @@ pub fn set_wasi_shim_url(url: &str) {
 	let _ = url;
 }
 
-/// Experimental: transpile options for the browser backend, for benchmarking. Not stable.
-#[doc(hidden)]
-pub fn __set_transpile_options(fast_path: bool, runtime_url: Option<&str>) {
+/// Browser only: makes generated bindings import jco's component-model runtime from `url`
+/// instead of carrying their own copy, so every component on the page shares one. `url` is
+/// the absolute URL of the `dist/` directory of `@bytecodealliance/jco-cm-runtime` (0.0.3,
+/// experimental). Repeat loads get a little faster and the generated JS shrinks; the first
+/// load fetches the runtime's files. `None` (the default) bundles the runtime into each
+/// component. Takes effect for components loaded afterwards. Does nothing natively.
+pub fn set_jco_runtime_url(url: Option<&str>) {
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	backend::set_transpile_options(fast_path, runtime_url);
+	backend::set_jco_runtime_url(url);
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-	let _ = (fast_path, runtime_url);
+	let _ = url;
 }
 
 /// Why a runtime operation failed.

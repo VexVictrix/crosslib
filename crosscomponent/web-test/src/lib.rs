@@ -43,10 +43,10 @@ async fn host_resources_collected(f: &scenarios::Fixtures) -> Result<(), String>
 /// Fetches the fixtures from `fixtures_url` (a directory URL ending in `/`), points WASI at
 /// `shim_url`, runs every scenario, and returns one line per scenario: `ok name` or
 /// `FAIL name: message`.
-/// Experimental transpile options (see `crosscomponent::__set_transpile_options`).
+/// Where generated bindings import jco's runtime from (`None`: bundled).
 #[wasm_bindgen]
-pub fn set_transpile_options(fast_path: bool, runtime_url: Option<String>) {
-	crosscomponent::__set_transpile_options(fast_path, runtime_url.as_deref());
+pub fn set_jco_runtime_url(url: Option<String>) {
+	crosscomponent::set_jco_runtime_url(url.as_deref());
 }
 
 /// Times loading the provider fixture (first load, then the average of 9 more) and calls

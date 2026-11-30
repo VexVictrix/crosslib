@@ -455,6 +455,28 @@ pub async fn component_resources_as_vals(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// Loading the same bytes again reuses the compiled (natively) or transpiled (browser)
+/// component. Instances must still be separate: their own state, and a trap in one
+/// doesn't stop the other.
+pub async fn same_component_twice(f: &Fixtures) -> Result {
+	let mut rt = runtime(false);
+	let a = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	let b = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	let counters = "test:fixtures/counters";
+	let kept = ok!(rt.call(a, counters, "[constructor]counter", &[Val::U32(1)]).await);
+	ensure!(live_count(&mut rt, a).await? == 1 && live_count(&mut rt, b).await? == 0, "state is shared");
+	drop(kept);
+
+	let mut rt = Runtime::new(Config { fuel: Some(1_000_000), ..Config::default() }).unwrap();
+	let x = ok!(rt.load("spin", &f["spin"]).await);
+	let y = ok!(rt.load("spin", &f["spin"]).await);
+	for id in [x, y] {
+		let err = rt.call(id, "test:fixtures/app", "run", &[]).await.err();
+		ensure!(matches!(err, Some(Error::OutOfFuel)), "{id}: {err:?}");
+	}
+	Ok(())
+}
+
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
 	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
 		Ok([Val::U32(n)]) => Ok(*n),
@@ -478,5 +500,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("host_resources", host_resources(f).await),
 		("typed_bindings", typed_bindings(f).await),
 		("component_resources_as_vals", component_resources_as_vals(f).await),
+		("same_component_twice", same_component_twice(f).await),
 	]
 }

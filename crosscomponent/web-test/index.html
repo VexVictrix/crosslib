@@ -3,14 +3,14 @@
 <title>crosscomponent web tests</title>
 <pre id="out">running…</pre>
 <script type="module">
-	import init, { run_tests, bench, set_transpile_options } from "./pkg/web_test.js";
+	import init, { run_tests, bench, set_jco_runtime_url } from "./pkg/web_test.js";
 	const out = document.getElementById("out");
 	try {
 		await init();
 		const shim = new URL("./vendor/preview2-shim/dist/browser/index.js", location.href).href;
 		const params = new URLSearchParams(location.search);
 		const runtime = params.has("runtime") ? new URL("./vendor/jco-cm-runtime/dist/", location.href).href : undefined;
-		set_transpile_options(params.has("fast"), runtime);
+		set_jco_runtime_url(runtime);
 		const fixtures = "../fixtures/target/wasm32-wasip2/release/";
 		const report = params.has("bench") ? `ok bench: ${await bench(fixtures, shim)}` : await run_tests(fixtures, shim);
 		out.textContent = report;

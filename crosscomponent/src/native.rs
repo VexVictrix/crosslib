@@ -9,7 +9,7 @@
 
 use crate::{ComponentId, Config, DropFn, Error, HostDefs, HostFn, InterfaceName, Output, Resource, Val};
 use std::{
-	collections::{BTreeMap, HashMap},
+	collections::{BTreeMap, HashMap, VecDeque},
 	sync::{Arc, Mutex, TryLockError},
 };
 use wasmtime::{
@@ -300,14 +300,19 @@ pub struct Runtime {
 	components: BTreeMap<ComponentId, Loaded>,
 	next_id: u64,
 	keys: Keys,
+	/// Recently compiled components by hash of their bytes, newest last.
+	compiled: VecDeque<(u64, Component)>,
 }
+
+/// How many compiled components a runtime keeps.
+const COMPILED_CACHE: usize = 32;
 
 impl Runtime {
 	pub fn new(config: Config) -> Result<Self, Error> {
 		let mut c = wasmtime::Config::new();
 		c.consume_fuel(true);
 		let engine = Engine::new(&c).map_err(|e| Error::Invalid(e.to_string()))?;
-		Ok(Self { engine, config, components: BTreeMap::new(), next_id: 0, keys: Keys::default() })
+		Ok(Self { engine, config, components: BTreeMap::new(), next_id: 0, keys: Keys::default(), compiled: VecDeque::new() })
 	}
 
 	pub fn config(&self) -> &Config {
@@ -322,7 +327,7 @@ impl Runtime {
 		host: &HostDefs,
 	) -> Result<ComponentId, Error> {
 		let id = ComponentId(self.next_id);
-		let component = Component::new(&self.engine, bytes).map_err(|e| Error::Invalid(format!("{name}: {e}")))?;
+		let component = self.compile(name, bytes)?;
 		let ty = component.component_type();
 
 		let mut linker = Linker::<Host>::new(&self.engine);
@@ -496,6 +501,25 @@ impl Runtime {
 			}
 		}
 		Ok(())
+	}
+
+	/// Compiles `bytes`, or reuses the compiled component for the same bytes.
+	fn compile(&mut self, name: &str, bytes: &[u8]) -> Result<Component, Error> {
+		let key = {
+			use std::hash::{Hash, Hasher};
+			let mut h = std::collections::hash_map::DefaultHasher::new();
+			bytes.hash(&mut h);
+			h.finish()
+		};
+		if let Some((_, c)) = self.compiled.iter().find(|(k, _)| *k == key) {
+			return Ok(c.clone());
+		}
+		let component = Component::new(&self.engine, bytes).map_err(|e| Error::Invalid(format!("{name}: {e}")))?;
+		if self.compiled.len() == COMPILED_CACHE {
+			self.compiled.pop_front();
+		}
+		self.compiled.push_back((key, component.clone()));
+		Ok(component)
 	}
 
 	pub fn define_resource(&mut self, drop: DropFn) -> crate::ResourceType {

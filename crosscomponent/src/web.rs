@@ -13,7 +13,7 @@ use js_component_bindgen::{InstantiationMode, TranspileConfig, TranspileOpts, tr
 use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
 use std::{
 	cell::RefCell,
-	collections::{BTreeMap, HashMap},
+	collections::{BTreeMap, HashMap, VecDeque},
 	rc::Rc,
 };
 use wasm_bindgen::{JsCast, prelude::*};
@@ -112,15 +112,77 @@ struct Cx<'a> {
 const DEFAULT_SHIM_URL: &str = "https://cdn.jsdelivr.net/npm/@bytecodealliance/preview2-shim@0.32.0/dist/browser/index.js";
 
 thread_local! {
-	/// Experimental transpile settings: (perf_sync_fast_path, external CM runtime base URL).
-	static TRANSPILE: RefCell<(bool, Option<String>)> = const { RefCell::new((false, None)) };
+	/// Base URL of jco's component-model runtime, if generated code imports it.
+	static JCO_RUNTIME_URL: RefCell<Option<String>> = const { RefCell::new(None) };
+	/// Recently transpiled components, newest last (see `transpiled`).
+	static TRANSPILED: RefCell<VecDeque<(u64, Rc<Transpiled>)>> = const { RefCell::new(VecDeque::new()) };
 	static SHIM_URL: RefCell<String> = RefCell::new(DEFAULT_SHIM_URL.to_string());
 	static SHIMS: RefCell<HashMap<String, JsValue>> = RefCell::new(HashMap::new());
 }
 
-#[doc(hidden)]
-pub fn set_transpile_options(fast_path: bool, runtime_url: Option<&str>) {
-	TRANSPILE.with(|t| *t.borrow_mut() = (fast_path, runtime_url.map(str::to_string)));
+pub fn set_jco_runtime_url(url: Option<&str>) {
+	JCO_RUNTIME_URL.with(|u| *u.borrow_mut() = url.map(str::to_string));
+}
+
+/// How many transpiled components to keep.
+const TRANSPILED_CACHE: usize = 32;
+
+/// A component transpiled and its JS imported: what every load of the same bytes shares.
+/// The generated module keeps no state outside `instantiate`, so sharing it is safe.
+struct Transpiled {
+	module: JsValue,
+	/// The import keys the generated code looks up.
+	imports: Vec<String>,
+	/// Core modules, before limits are applied (each load has its own `Config`).
+	core: Vec<(String, Vec<u8>)>,
+}
+
+/// Transpiles `bytes` and imports the generated JS, or reuses an earlier result for the
+/// same bytes and runtime URL.
+async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
+	let runtime = JCO_RUNTIME_URL.with(|u| u.borrow().clone());
+	let key = {
+		use std::hash::{Hash, Hasher};
+		let mut h = std::collections::hash_map::DefaultHasher::new();
+		(bytes, &runtime).hash(&mut h);
+		h.finish()
+	};
+	if let Some(t) = TRANSPILED.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
+		return Ok(t);
+	}
+
+	let opts = TranspileOpts {
+		name: "guest".into(),
+		instantiation_mode: Some(InstantiationMode::Async),
+		no_typescript: true,
+		nodejs_compat_disabled: true,
+		base64_cutoff: 0,
+		..Default::default()
+	};
+	// The fast path skips per-call task bookkeeping where nothing can observe it.
+	let mut cfg = TranspileConfig::builder().opts(opts).perf_sync_fast_path(true).build();
+	if runtime.is_some() {
+		cfg.cm_runtime_sync_imports = Some(true);
+	}
+	cfg.cm_runtime_es_module = runtime;
+	let out = transpile_with_config(bytes, cfg).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))?;
+	let js = out
+		.files
+		.iter()
+		.find(|(n, _)| n.ends_with(".js"))
+		.ok_or_else(|| Error::Invalid(format!("{name}: transpiling produced no JavaScript")))?;
+	let source = crate::jsfix::fix_loop_closures(&String::from_utf8_lossy(&js.1));
+	let module = import_source(&source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
+	let core = out.files.into_iter().filter(|(n, _)| n.ends_with(".wasm")).collect();
+	let t = Rc::new(Transpiled { module, imports: out.imports, core });
+	TRANSPILED.with(|c| {
+		let mut c = c.borrow_mut();
+		if c.len() == TRANSPILED_CACHE {
+			c.pop_front();
+		}
+		c.push_back((key, t.clone()));
+	});
+	Ok(t)
 }
 
 pub fn set_wasi_shim_url(url: &str) {
@@ -195,21 +257,7 @@ impl Runtime {
 			}
 			DecodedWasm::WitPackage(..) => return Err(Error::Invalid(format!("{name}: a WIT package, not a component"))),
 		};
-		let opts = TranspileOpts {
-			name: "guest".into(),
-			instantiation_mode: Some(InstantiationMode::Async),
-			no_typescript: true,
-			nodejs_compat_disabled: true,
-			base64_cutoff: 0,
-			..Default::default()
-		};
-		let (fast, runtime) = TRANSPILE.with(|t| t.borrow().clone());
-		let mut cfg = TranspileConfig::builder().opts(opts).perf_sync_fast_path(fast).build();
-		if runtime.is_some() {
-			cfg.cm_runtime_sync_imports = Some(true);
-		}
-		cfg.cm_runtime_es_module = runtime;
-		let out = transpile_with_config(bytes, cfg).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))?;
+		let transpiled = transpiled(name, bytes).await?;
 
 		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
 		let state = new_state(name, &fuel);
@@ -222,7 +270,7 @@ impl Runtime {
 		let stdout = Rc::new(RefCell::new(Vec::new()));
 		let stderr = Rc::new(RefCell::new(Vec::new()));
 		let mut wasi: Option<Object> = None;
-		for key in &out.imports {
+		for key in &transpiled.imports {
 			let value: JsValue = if key.starts_with("wasi:") {
 				if wasi.is_none() {
 					let (out_mode, out_sink) = sink(config.stdout, &stdout, &mut sinks);
@@ -267,22 +315,15 @@ impl Runtime {
 			set(&imports, key, &value);
 		}
 
-		let js = out
-			.files
-			.iter()
-			.find(|(n, _)| n.ends_with(".js"))
-			.ok_or_else(|| Error::Invalid(format!("{name}: transpiling produced no JavaScript")))?;
-		let source = crate::jsfix::fix_loop_closures(&String::from_utf8_lossy(&js.1));
-		let module = import_source(&source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
 		// Core modules, rewritten to enforce the fuel and memory limits (see limits.rs).
 		let limits = Limits { fuel: config.fuel, max_memory: config.max_memory };
 		let files = Map::new();
-		for (n, b) in out.files.iter().filter(|(n, _)| n.ends_with(".wasm")) {
+		for (n, b) in &transpiled.core {
 			let b = limits::apply(b, limits).map_err(|e| Error::Invalid(format!("{name}: {n}: {e}")))?;
 			files.set(&JsValue::from_str(n), &Uint8Array::from(b.as_slice()));
 		}
 		self.pending.borrow_mut().take();
-		let instance = instantiate(&module, &files, &imports, &state).await.map_err(|e| self.error(name, &e))?;
+		let instance = instantiate(&transpiled.module, &files, &imports, &state).await.map_err(|e| self.error(name, &e))?;
 
 		let exports: Vec<InterfaceName> = types.export_interfaces().map(|(n, _)| n).collect();
 		for e in &exports {
