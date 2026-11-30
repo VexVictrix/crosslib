@@ -85,6 +85,8 @@ export interface ComponentInfo {
 	exportFuncs: string[];
 	/** Imported interfaces WASI doesn't provide. */
 	requires: string[];
+	/** The functions of each imported or exported interface, by its full name, with WIT names (`"[method]counter.get"`). */
+	functions: Record<string, string[]>;
 }
 
 /** Options for `Runtime.hostFunc`. */
@@ -117,6 +119,12 @@ export declare class Runtime {
 	 * then the arguments.
 	 */
 	hostFunc(iface: string, name: string, fn: (...args: any[]) => any, options?: HostFuncOptions): this;
+	/**
+	 * Provides interface `iface` by forwarding each of `funcs` (WIT names, as
+	 * `inspect(bytes).functions[iface]` lists them) to `fn(func, args, caller)`, as async host
+	 * functions. Values pass through as they are; resources don't cross this way.
+	 */
+	forwardInterface(iface: string, funcs: string[], fn: (func: string, args: any[], caller: number) => any): this;
 	/** Defines resource type `name` of host interface `iface`; `drop(rep)` runs when a component drops its handle. */
 	hostResource(iface: string, name: string, drop?: (rep: number) => void): ResourceType;
 	/** Loads, links and instantiates a component. Resolves to its id. */
@@ -147,8 +155,11 @@ export declare class Runtime {
 	stderr(id: number): string;
 }
 
-/** Loads the SDK's own wasm module (done for you; call it to load the module from `wasmUrl`). */
-export declare function initialize(wasmUrl?: string | URL): Promise<unknown>;
+/**
+ * Loads the SDK's own wasm module (done for you). Call it first to load the module from
+ * `wasmUrl`, or to pass a `WebAssembly.Module` compiled once and posted to each worker.
+ */
+export declare function initialize(wasmUrl?: string | URL | WebAssembly.Module): Promise<unknown>;
 /** What a component imports and exports, without loading it. */
 export declare function inspect(source: Source): Promise<ComponentInfo>;
 /** Where WASI comes from: `@bytecodealliance/preview2-shim` 0.32's `dist/browser/index.js` (absolute URL). */

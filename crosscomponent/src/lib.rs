@@ -372,6 +372,35 @@ impl Runtime {
 		self.define(interface, func, HostFunc::Async(Arc::new(move |caller, args| Box::pin(f(caller, args)))))
 	}
 
+	/// Provides interface `interface` by forwarding each of `funcs` (WIT names, as
+	/// [`ComponentInfo::functions`] lists them) to `f(caller, func, args)`, as async host
+	/// functions: typically to a component in another runtime, through its [`Caller`], or to
+	/// another worker. Values pass through as they are, so `f` can hand them to
+	/// [`Caller::call`] and return its results.
+	///
+	/// Resources don't cross runtimes this way: an interface whose functions take or return
+	/// handles needs the consumer's own bookkeeping (see DESIGN.md, Worker isolation).
+	///
+	/// ```ignore
+	/// let funcs = &inspect(&provider_bytes)?.functions["test:fixtures/math@0.1.0"];
+	/// let to = other.caller();
+	/// rt.forward_interface("test:fixtures/math", funcs, move |_, func, args| async move {
+	///     to.call(provider, "test:fixtures/math", &func, &args).await.map_err(|e| e.to_string())
+	/// })?;
+	/// ```
+	pub fn forward_interface<F, Fut>(&mut self, interface: &str, funcs: &[String], f: F) -> Result<&mut Self, Error>
+	where
+		F: Fn(ComponentId, String, Vec<Val>) -> Fut + Send + Sync + 'static,
+		Fut: std::future::Future<Output = Result<Vec<Val>, String>> + 'static,
+	{
+		let f = Arc::new(f);
+		for func in funcs {
+			let (f, name) = (f.clone(), func.clone());
+			self.host_func_async(interface, func, move |caller, args| f(caller, name.clone(), args))?;
+		}
+		Ok(self)
+	}
+
 	fn define(&mut self, interface: &str, func: &str, f: HostFunc) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
 		self.host.funcs.entry(name).or_default().insert(func.to_string(), f);

@@ -8,7 +8,8 @@ let ready = null;
 
 /**
  * Loads the SDK's own wasm module. Called for you by `Runtime.create` and `inspect`; call
- * it first only to load the module from somewhere else (`wasmUrl`).
+ * it first to load the module from somewhere else (`wasmUrl`), or with a
+ * `WebAssembly.Module` compiled once and posted to each worker.
  */
 export function initialize(wasmUrl) {
 	ready ??= init(wasmUrl === undefined ? undefined : { module_or_path: wasmUrl });
@@ -70,6 +71,18 @@ export class Runtime {
 	 */
 	hostFunc(iface, name, fn, options = {}) {
 		this.#raw.hostFunc(iface, name, fn, Boolean(options.withCaller), Boolean(options.async));
+		return this;
+	}
+
+	/**
+	 * Provides interface `iface` by forwarding each of `funcs` (WIT names, as
+	 * `inspect(bytes).functions[iface]` lists them) to `fn(func, args, caller)`, as async host
+	 * functions: typically to a component in another runtime or worker.
+	 */
+	forwardInterface(iface, funcs, fn) {
+		for (const func of funcs) {
+			this.hostFunc(iface, func, (caller, ...args) => fn(func, args, caller), { async: true, withCaller: true });
+		}
 		return this;
 	}
 

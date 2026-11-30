@@ -875,11 +875,11 @@ pub async fn nested_calls(f: &Fixtures) -> Result {
 
 	// Runtime 1 gets `math` from runtime 2: a consumer there, c1, calls p2 through it.
 	let forward = rt2.caller();
-	for func in ["add", "greet", "translate", "area"] {
-		ok!(rt1.host_func_async(math, func, move |_, args| async move {
-			forward.call(p2, "test:fixtures/math", func, &args).await.map_err(|e| e.to_string())
-		}));
-	}
+	let funcs = ok!(inspect(&f["provider"])).functions.remove("test:fixtures/math@0.1.0").unwrap_or_default();
+	ensure!(funcs == ["add", "greet", "translate", "area"], "math functions {funcs:?}");
+	ok!(rt1.forward_interface(math, &funcs, move |_, func, args| async move {
+		forward.call(p2, "test:fixtures/math", &func, &args).await.map_err(|e| e.to_string())
+	}));
 	let c1 = ok!(rt1.load("consumer", &f["consumer"]).await);
 	// c1 (runtime 1) -> p2 (runtime 2) -> log -> p1 (runtime 1, while c1 waits).
 	let out = ok!(rt1.call(c1, "test:fixtures/app", "run", &[]).await);

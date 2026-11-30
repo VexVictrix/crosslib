@@ -77,6 +77,12 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
   (`setPersistentCache(false)` turns that off).
 - **Pre-transpiled components** (made with the `crosscomponent-transpile` crate) load
   like components, without transpiling in the page.
+- **Forwarding:** `rt.forwardInterface(iface, funcs, (func, args, caller) => ...)` provides
+  an interface by passing its calls on, typically to a component in another runtime or
+  worker; `inspect(bytes).functions[iface]` lists the function names.
+- **Workers:** the SDK runs in module workers. `initialize(module)` takes a
+  `WebAssembly.Module` compiled once on the page. `examples/worker-groups` is a recipe for
+  groups of components in workers, with a watchdog that terminates a stuck worker.
 - **Concurrency:** operations run one at a time. A synchronous method called while one is
   running throws `"Busy"`. The exception: while a call waits in an async host function,
   other calls go in at once, so an async host function can itself call the runtime. A

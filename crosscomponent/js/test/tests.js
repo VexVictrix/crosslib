@@ -2,6 +2,9 @@
 // Run with `node test/run.mjs` after ./build.sh.
 
 import { Runtime, inspect, setWasiShimUrl } from "../index.js";
+import { Group } from "../examples/worker-groups/groups.js";
+
+const SHIM_URL = new URL("./vendor/preview2-shim/dist/browser/index.js", import.meta.url).href;
 
 const FIXTURES = new URL("../../fixtures/target/wasm32-wasip2/release/", import.meta.url);
 const cache = new Map();
@@ -256,6 +259,51 @@ const tests = {
 		eq(await rt.call(t, "", "run", [4]), "40", "top-level run");
 	},
 
+	async "forwarding an interface"() {
+		const funcs = (await inspect(await wasm("provider"))).functions["test:fixtures/math@0.1.0"];
+		const there = await Runtime.create();
+		there.hostFunc("test:fixtures/log", "log", () => {});
+		const p = await there.load("provider", await wasm("provider"));
+		const here = await Runtime.create();
+		here.forwardInterface("test:fixtures/math", funcs, (func, args) => there.call(p, MATH, func, args));
+		const c = await here.load("consumer", await wasm("consumer"));
+		eq(await here.call(c, "test:fixtures/app", "run"), '42 hello, consumer! (6, 3) Ok(18) Err("empty shape")', "run");
+	},
+
+	async "worker groups (examples/worker-groups)"() {
+		const logs = [];
+		const funcs = (await inspect(await wasm("provider"))).functions["test:fixtures/math@0.1.0"];
+		// Group b: a provider, whose log calls back into group a.
+		const a = await Group.create("a", { shimUrl: SHIM_URL });
+		const b = await Group.create("b", { shimUrl: SHIM_URL });
+		let a2;
+		await b.provide("test:fixtures/log", ["log"], async (func, [msg]) => {
+			logs.push(msg);
+			logs.push(await a.call(a2, MATH, "add", [1, 2]));
+		});
+		const p = await b.load("provider", await wasm("provider"));
+		// Group a: its own provider (a2), and a consumer linked to b's provider.
+		await a.provide("test:fixtures/log", ["log"], () => {});
+		a2 = await a.load("provider", await wasm("provider"));
+		await a.provide("test:fixtures/math", funcs, (func, args) => b.call(p, MATH, func, args));
+		const c = await a.load("consumer", await wasm("consumer"));
+		// c (a) -> p (b) -> log (page) -> a2 (a, while c waits).
+		eq(await a.call(c, "test:fixtures/app", "run"), '42 hello, consumer! (6, 3) Ok(18) Err("empty shape")', "run");
+		eq(logs, ["greeting consumer", 3], "logs");
+
+		// The watchdog: `spin` loops with no fuel or timeout, so only terminating stops it.
+		const s = await Group.create("s", { shimUrl: SHIM_URL, watchdog: 300 });
+		await s.provide("test:fixtures/log", ["log"], () => {});
+		const sp = await s.load("provider", await wasm("provider"));
+		const spin = await s.load("spin", await wasm("spin"));
+		await rejects(s.call(spin, "test:fixtures/app", "run"), "Timeout", "spin");
+		eq(s.dead, true, "terminated");
+		await rejects(s.call(sp, MATH, "add", [1, 2]), "Trap", "after termination");
+		await s.restart();
+		eq(await s.call(sp, MATH, "add", [1, 2]), 3, "after restart");
+		for (const g of [a, b, s]) g.terminate();
+	},
+
 	async "inspect"() {
 		const info = await inspect(await wasm("provider"));
 		eq(info.requires, ["test:fixtures/log@0.1.0"], "requires");
@@ -266,7 +314,7 @@ const tests = {
 };
 
 export async function runTests() {
-	await setWasiShimUrl(new URL("./vendor/preview2-shim/dist/browser/index.js", import.meta.url).href);
+	await setWasiShimUrl(SHIM_URL);
 	const lines = [];
 	for (const [name, test] of Object.entries(tests)) {
 		try {

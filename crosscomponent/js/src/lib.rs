@@ -209,6 +209,11 @@ pub fn inspect(bytes: Uint8Array) -> Result<JsValue, JsValue> {
 	set(&out, "exportFuncs", &strings(&info.export_funcs));
 	let requires: Vec<_> = info.requires().cloned().collect();
 	set(&out, "requires", &names(&requires));
+	let functions = Object::new();
+	for (iface, funcs) in &info.functions {
+		set(&functions, iface, &strings(funcs));
+	}
+	set(&out, "functions", &functions);
 	Ok(out.into())
 }
 

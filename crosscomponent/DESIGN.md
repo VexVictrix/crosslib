@@ -34,7 +34,8 @@ rt.load_all(&[(name, &bytes)]).await -> Vec<ComponentId>  // a batch, in depende
 rt.load_all_with(&[(name, &bytes, Config)]).await
 rt.set_provider("ns:pkg/iface", Some("name"))             // choose among exporters
 rt.reload(id, &bytes).await                               // same id; dependents re-linked
-inspect(&bytes) -> ComponentInfo                          // imports/exports, without loading
+inspect(&bytes) -> ComponentInfo                          // imports/exports (+ functions), without loading
+rt.forward_interface(iface, &funcs, |caller, func, args| async { .. })  // provide it elsewhere
 crosscomponent_transpile::pretranspile(&bytes)         // for browsers, ahead of time
 rt.unload(id)                                             // Err(InUse) if others link to it
 rt.unload_with_dependents(id) -> Vec<ComponentId>         // dependents first
@@ -609,9 +610,9 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
 `tests/bindgen.rs` compiles bindings for a WIT file with every supported type
 (`tests/wit/kitchen.wit`) and checks their conversions.
 
-## Worker isolation (planned)
+## Worker isolation
 
-Not implemented yet. The goal: wall-clock timeouts that can stop any guest, and pages that
+Implemented as library primitives plus a recipe (`js/examples/worker-groups`). The goal: wall-clock timeouts that can stop any guest, and pages that
 stay responsive while components run. In browsers that needs workers, because only
 `worker.terminate()` stops a guest the tick check can't reach.
 
@@ -651,11 +652,13 @@ needs it fails with `Error::Unsupported`. Components that don't need it are unaf
      JavaScript SDK). So a JS async host function can call the runtime, and other calls
      the page makes during a suspension run too.
    - **Out of scope:** overlapping top-level calls from Rust. Those stay serial.
-3. **Interface signatures.** `inspect`, or `rt.export_signature(id, iface)`, also lists each
-   interface's functions (WIT names, parameter and result types) and resource types, so
-   consumers can forward an interface generically. A helper does the common case:
-   `rt.forwardInterface(iface, sig, (func, args) => ..)` registers an async host function for
-   each function.
+3. **Interface signatures** (done). `ComponentInfo::functions` (JS `info.functions`) lists the
+   functions of each imported and exported interface by full name, with WIT names
+   (`[method]counter.get` included). Names are all forwarding needs, since `Val`s (and
+   jco values) pass through unchanged, so parameter types weren't added.
+   `rt.forward_interface(iface, &funcs, |caller, func, args| async {..})` (JS
+   `rt.forwardInterface(iface, funcs, (func, args, caller) => ..)`) registers an async host
+   function per function. Resources don't cross runtimes this way.
 4. **Real sleeps** (done). `Config::blocking_sleeps` (JS `blockingSleeps`) makes
    `wasi:io/poll`'s `block` / `poll` suspending imports, so clock sleeps wait while the page
    goes on. A sleep past the deadline fails at once, as natively. It's off by default,
@@ -668,14 +671,17 @@ needs it fails with `Error::Unsupported`. Components that don't need it are unaf
    backends, so calls made while a component starts up see it too, and `reload` keeps it.
    `host_func` is `host_func_with_caller` ignoring the id. Typed bindings don't expose it
    yet.
-6. **The SDK in workers.**
-   - **Sharing the module:** `initialize()` accepts a `WebAssembly.Module`, so the main thread
-     compiles the SDK once and posts it to each worker.
+6. **The SDK in workers** (done). It needed no changes: it uses only what a module worker
+   has.
+   - **Sharing the module:** `initialize()` accepts a `WebAssembly.Module` (wasm-bindgen
+     takes one), so the page compiles the SDK once and posts it to each worker. The recipe's
+     `sdkModule()` does this.
    - **Cache:** the IndexedDB transpile cache is already shared, since it's per origin.
    - **Pre-transpiled components:** workers can use the build without the `transpiler`
      feature and load components pre-transpiled with `crosscomponent-transpile`, so they
      don't carry the transpiler at all.
-   - **Tests:** `js/test` runs the SDK inside a module worker.
+   - **Tests:** the SDK test `worker groups` runs the SDK in module workers, through the
+     recipe.
 
 ### Left to the consumer
 
@@ -702,9 +708,11 @@ the *provider* owns, and component resources as host function parameters and res
 1. ✅ Async host functions, `blocking_sleeps`, caller identity (1, 4, 5): the JSPI transpile
    mode and timeouts while suspended.
 2. ✅ Nested calls during suspension (2).
-3. Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe
+3. ✅ Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe
    `js/examples/worker-groups`: a group per worker, a watchdog, restarts and forwarding
-   between groups through a main-thread hub. The recipe doubles as the test.
+   between groups through a main-thread hub. The recipe doubles as the test: a chain
+   from group a to group b, through the page and back into a; an endless loop stopped by
+   the watchdog; a restart with the same ids.
 
 If consumers all end up copying the recipe, it can become an optional module later without
 changing the core.
@@ -748,11 +756,11 @@ runs clippy and rustdoc with warnings denied, the native tests, and the browser 
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
 5. ✅ Browser limits (metering and memory rewriting). ✅ Async host functions (JSPI) and
    host functions told their caller, `blocking_sleeps`, and nested calls during
-   suspension (`Runtime::caller`). Next: interface signatures and `forwardInterface`, so
-   wall-clock timeouts can be enforced by running runtimes in workers (see Worker
+   suspension (`Runtime::caller`). Wall-clock timeouts that stop any guest are a
+   documented pattern: runtimes in workers (`js/examples/worker-groups`, see Worker
    isolation).
-6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: the SDK in workers,
-   `forwardInterface`, and the `worker-groups` recipe (see Worker isolation).
+6. ✅ JS SDK (npm package `crosscomponent`, `js/`), including `forwardInterface`, the SDK in
+   workers, and the `worker-groups` recipe (see Worker isolation). Next: publishing.
 7. ✅ Release prep: crates.io and npm metadata, packaging verified, CI
    (`.github/workflows/crosscomponent.yml`). See "Releasing".
 8. Component-model async / WASI 0.3.
