@@ -552,6 +552,29 @@ pub async fn component_resources_in_host_functions(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// Host functions defined with `host_func_with_caller` learn which component called them,
+/// including during instantiation and after a reload (which keeps the id).
+pub async fn host_function_caller(f: &Fixtures) -> Result {
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let mut rt = runtime(false);
+	let s = seen.clone();
+	ok!(rt.host_func_with_caller("test:fixtures/log", "log", move |caller, _| {
+		s.lock().unwrap().push(caller);
+		Ok(vec![])
+	}));
+	let a = ok!(rt.load("provider", &f["provider"]).await);
+	let b = ok!(rt.load("provider", &f["provider"]).await);
+	ensure!(a != b, "same id twice");
+	let math = "test:fixtures/math";
+	ok!(rt.call(b, math, "greet", &["b".into()]).await);
+	ok!(rt.call(a, math, "greet", &["a".into()]).await);
+	ok!(rt.reload(a, &f["provider"]).await);
+	ok!(rt.call(a, math, "greet", &["a".into()]).await);
+	let got = seen.lock().unwrap().clone();
+	ensure!(got == [b, a, a], "callers {got:?}, expected [{b}, {a}, {a}]");
+	Ok(())
+}
+
 /// Loading the same bytes again reuses the compiled (natively) or transpiled (browser)
 /// component. Instances must still be separate: their own state, and a trap in one
 /// doesn't stop the other.
@@ -755,5 +778,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("load_order_and_reload", load_order_and_reload(f).await),
 		("timeout", timeout(f).await),
 		("component_resources_in_host_functions", component_resources_in_host_functions(f).await),
+		("host_function_caller", host_function_caller(f).await),
 	]
 }

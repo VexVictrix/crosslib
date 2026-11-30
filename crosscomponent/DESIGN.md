@@ -19,6 +19,7 @@ with wasm-bindgen behind a JS API, so the linking rules live in one place.
 ```rust
 Runtime::new(Config) -> Result<Runtime>                   // !Send on every target
 rt.host_func("game:api/world@1.0.0", "spawn", |args: &[Val]| -> Result<Vec<Val>, String>)
+rt.host_func_with_caller(iface, "spawn", |caller: ComponentId, args| ..)  // knows who calls
 rt.host_resource("game:api/world@1.0.0", "entity", |rep| ..) -> ResourceType  // + host_funcs
                                                           // "[constructor]entity", "[method]entity.x", ...
 ResourceType::own(rep) / ::borrow(rep) -> Val             // handles: Val::Resource(Resource)
@@ -603,9 +604,13 @@ needs it fails with `Error::Unsupported`. Components that don't need it are unaf
    suspending imports that wait on a timer, capped at the call's deadline. It's off by
    default, keeping today's early return. Consumers can't do this themselves, because
    `wasi:*` is always the runtime's own.
-5. **The caller's identity.** Host functions can receive the calling `ComponentId`
-   (`host_func_with_caller`, or a `cx` argument in the SDK), for routing, call chains and
-   permissions.
+5. **The caller's identity** (done). `host_func_with_caller` gives the host function the
+   calling `ComponentId` before its arguments, for routing, call chains and permissions.
+   The JS SDK's `hostFunc(iface, name, fn, { withCaller: true })` passes the id as a
+   number first (`host_func_js_with_caller`). The id is known before instantiation on both
+   backends, so calls made while a component starts up see it too, and `reload` keeps it.
+   `host_func` is `host_func_with_caller` ignoring the id. Typed bindings don't expose it
+   yet.
 6. **The SDK in workers.**
    - **Sharing the module:** `initialize()` accepts a `WebAssembly.Module`, so the main thread
      compiles the SDK once and posts it to each worker.
@@ -637,7 +642,7 @@ the *provider* owns, and component resources as host function parameters and res
 
 ### Plan
 
-1. Async host functions, `blocking_sleeps`, caller identity (1, 4, 5): the JSPI transpile
+1. Async host functions, `blocking_sleeps`, caller identity (1, 4, 5; 5 is done): the JSPI transpile
    mode and timeouts while suspended.
 2. Nested calls during suspension (2).
 3. Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe

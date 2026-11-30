@@ -88,28 +88,39 @@ impl fmt::Display for ComponentId {
 /// A host function: takes the guest's arguments and returns its results.
 pub type HostFn = Arc<dyn Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
 
+/// A host function that is also told which component called it.
+pub type CallerHostFn = Arc<dyn Fn(ComponentId, &[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
+
+/// A JavaScript host function (JS SDK), and whether it takes the caller's id first.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[derive(Clone)]
+pub(crate) struct JsHostFn {
+	pub(crate) f: js_sys::Function,
+	pub(crate) with_caller: bool,
+}
+
 /// Called with a host resource's `rep` when a component drops its last owned handle.
 pub(crate) type DropFn = Arc<dyn Fn(u32) + Send + Sync>;
 
 /// Everything the host defines for components: functions and resource types, by interface.
 #[derive(Default)]
 pub(crate) struct HostDefs {
-	funcs: BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
+	funcs: BTreeMap<InterfaceName, BTreeMap<String, CallerHostFn>>,
 	/// Shared with [`typed::Cx`], so typed handles can find their resource types.
 	resources: typed::ResourceMap,
 	/// Interface -> the name of the component that should provide it (`set_provider`).
 	providers: BTreeMap<InterfaceName, String>,
 	/// Host functions written in JavaScript (the JS SDK), called with jco's values directly.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	js_funcs: BTreeMap<InterfaceName, BTreeMap<String, js_sys::Function>>,
+	js_funcs: BTreeMap<InterfaceName, BTreeMap<String, JsHostFn>>,
 }
 
 /// One host interface, as seen by an importing component.
 pub(crate) struct HostInterface<'a> {
-	funcs: Option<&'a BTreeMap<String, HostFn>>,
+	funcs: Option<&'a BTreeMap<String, CallerHostFn>>,
 	resources: Option<BTreeMap<String, ResourceType>>,
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	js_funcs: Option<&'a BTreeMap<String, js_sys::Function>>,
+	js_funcs: Option<&'a BTreeMap<String, JsHostFn>>,
 }
 
 impl HostDefs {
@@ -134,12 +145,12 @@ impl HostDefs {
 }
 
 impl HostInterface<'_> {
-	pub(crate) fn func(&self, name: &str) -> Option<HostFn> {
+	pub(crate) fn func(&self, name: &str) -> Option<CallerHostFn> {
 		self.funcs?.get(name).cloned()
 	}
 
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	pub(crate) fn js_func(&self, name: &str) -> Option<js_sys::Function> {
+	pub(crate) fn js_func(&self, name: &str) -> Option<JsHostFn> {
 		self.js_funcs?.get(name).cloned()
 	}
 
@@ -283,6 +294,19 @@ impl Runtime {
 		func: &str,
 		f: impl Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
 	) -> Result<&mut Self, Error> {
+		self.host_func_with_caller(interface, func, move |_, args| f(args))
+	}
+
+	/// Like [`host_func`](Self::host_func), and `f` is also given the [`ComponentId`] of the
+	/// component calling it: for routing, permissions, or telling apart several
+	/// components that import the same interface. During instantiation the id is the one
+	/// the component is about to get, and after [`reload`](Self::reload) it is the same id.
+	pub fn host_func_with_caller(
+		&mut self,
+		interface: &str,
+		func: &str,
+		f: impl Fn(ComponentId, &[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
+	) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
 		self.host.funcs.entry(name).or_default().insert(func.to_string(), Arc::new(f));
 		Ok(self)
@@ -317,7 +341,16 @@ impl Runtime {
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn host_func_js(&mut self, interface: &str, func: &str, f: js_sys::Function) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
-		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), f);
+		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller: false });
+		Ok(self)
+	}
+
+	/// Browser only (for the JS SDK): [`host_func_js`](Self::host_func_js), with the calling
+	/// component's id (a number, [`ComponentId::index`]) passed before the arguments.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub fn host_func_js_with_caller(&mut self, interface: &str, func: &str, f: js_sys::Function) -> Result<&mut Self, Error> {
+		let name = InterfaceName::parse(interface)?;
+		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller: true });
 		Ok(self)
 	}
 

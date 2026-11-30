@@ -63,9 +63,12 @@ export class Runtime {
 		return new Runtime(new raw.RawRuntime(config));
 	}
 
-	/** Defines function `name` of host interface `iface` (`""` for top-level imports). */
-	hostFunc(iface, name, fn) {
-		this.#raw.hostFunc(iface, name, fn);
+	/**
+	 * Defines function `name` of host interface `iface` (`""` for top-level imports). With
+	 * `{ withCaller: true }`, `fn` gets the calling component's id before the arguments.
+	 */
+	hostFunc(iface, name, fn, options = {}) {
+		this.#raw.hostFunc(iface, name, fn, Boolean(options.withCaller));
 		return this;
 	}
 

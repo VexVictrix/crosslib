@@ -5,7 +5,7 @@
 //! decoded with wit-parser. See DESIGN.md.
 
 use crate::{
-	ComponentId, Config, DropFn, Error, HostDefs, HostFn, HostInterface, InterfaceName, Output, Resource, ResourceType,
+	CallerHostFn, ComponentId, Config, DropFn, Error, HostDefs, HostInterface, JsHostFn, InterfaceName, Output, Resource, ResourceType,
 	Val,
 	limits::{self, Limits},
 };
@@ -77,7 +77,7 @@ extern "C" {
 	#[wasm_bindgen(js_name = cachePut)]
 	async fn cache_put(key: &str, source: &str, imports: &Array, core: &Array);
 	#[wasm_bindgen(js_name = hostJs)]
-	fn host_js(f: &js_sys::Function, owned: &Array, escaping: &Array, state: &Object) -> JsValue;
+	fn host_js(f: &js_sys::Function, owned: &Array, escaping: &Array, state: &Object, caller: &JsValue) -> JsValue;
 	fn unspread(f: &JsValue) -> JsValue;
 	#[wasm_bindgen(js_name = expressArgs)]
 	fn express_args(args: &Array, state: &Object) -> Array;
@@ -376,6 +376,8 @@ impl Runtime {
 		.map_err(|e| crate::prefix(name, e))?;
 		let handles = host_handles(&resolve, host);
 		let types = Rc::new(Types { resolve, world, handles });
+		// Known before instantiating, so host functions can tell who calls them.
+		let id = fixed_id.unwrap_or(ComponentId(self.next_id));
 		let transpiled = match pre {
 			Some(p) => from_pretranspiled(name, bytes, p).await?,
 			None => transpiled(name, bytes).await?,
@@ -414,7 +416,7 @@ impl Runtime {
 					// interface, as `{ default: f }` (jco's convention).
 					let def = host.interface(&InterfaceName::parse("")?).ok_or_else(unresolved)?;
 					let f = match def.js_func(key) {
-						Some(js) => host_js(&js, &owned_handles(&types, func), &escaping_params(&types, func), &state),
+						Some(js) => js_import(&js, &types, func, &state, id),
 						None => {
 							let f = def.func(key).ok_or_else(unresolved)?;
 							let closure = host_closure(
@@ -424,6 +426,7 @@ impl Runtime {
 								self.pending.clone(),
 								self.hosts.clone(),
 								state.clone(),
+								id,
 							);
 							let js = variadic(closure.as_ref()).into();
 							closures.push(closure);
@@ -441,7 +444,7 @@ impl Runtime {
 					.find(|(n, _)| n.base == base)
 					.ok_or_else(|| Error::Unsupported(format!("{name}: import {key} is not an interface")))?;
 				if let Some(def) = host.interface(&wanted) {
-					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name, state: &state };
+					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name, state: &state, id };
 					ctx.object(iface, &self.hosts, &self.pending, &mut closures)?.into()
 				} else {
 					let (&pid, provider) = self
@@ -479,7 +482,6 @@ impl Runtime {
 		for e in &exports {
 			register_classes(&get(&instance, &e.to_string()), &state);
 		}
-		let id = fixed_id.unwrap_or(ComponentId(self.next_id));
 		if fixed_id.is_none() {
 			self.next_id += 1;
 		}
@@ -726,10 +728,11 @@ fn sink(out: Output, buf: &Rc<RefCell<Vec<u8>>>, sinks: &mut Vec<SinkClosure>) -
 fn host_closure(
 	types: Rc<Types>,
 	func: WitFunc,
-	f: HostFn,
+	f: CallerHostFn,
 	pending: Rc<RefCell<Option<Error>>>,
 	hosts: HostTypes,
 	state: Object,
+	id: ComponentId,
 ) -> JsClosure {
 	Closure::new(move |args: Array| -> Result<JsValue, JsValue> {
 		let hosts = hosts.borrow();
@@ -742,7 +745,7 @@ fn host_closure(
 				.enumerate()
 				.map(|(i, p)| from_js(cx, &p.ty, &args.get(i as u32)))
 				.collect::<Result<Vec<_>, _>>()?;
-			let out = f(&vals).map_err(Error::Host)?;
+			let out = f(id, &vals).map_err(Error::Host)?;
 			match (&func.result, out.as_slice()) {
 				(None, []) => Ok(JsValue::UNDEFINED),
 				// For a `result` this is `{tag, val}`, which jco's import glue accepts.
@@ -761,6 +764,12 @@ fn host_closure(
 			err
 		})
 	})
+}
+
+/// JavaScript host function `js` as an import of component `id` (whose state is `state`).
+fn js_import(js: &JsHostFn, types: &Types, func: &WitFunc, state: &Object, id: ComponentId) -> JsValue {
+	let caller = if js.with_caller { JsValue::from_f64(id.index() as f64) } else { JsValue::UNDEFINED };
+	host_js(&js.f, &owned_handles(types, func), &escaping_params(types, func), state, &caller)
 }
 
 fn get(obj: &JsValue, key: &str) -> JsValue {
@@ -829,6 +838,8 @@ struct HostCtx<'a> {
 	component: &'a str,
 	/// The importing component's state.
 	state: &'a Object,
+	/// The importing component's id.
+	id: ComponentId,
 }
 
 impl HostCtx<'_> {
@@ -846,10 +857,10 @@ impl HostCtx<'_> {
 		closures: &mut Vec<JsClosure>,
 	) -> Result<JsValue, Error> {
 		if let Some(js) = self.def.js_func(&func.name) {
-			return Ok(host_js(&js, &owned_handles(self.types, func), &escaping_params(self.types, func), self.state));
+			return Ok(js_import(&js, self.types, func, self.state, self.id));
 		}
 		let f = self.def.func(&func.name).ok_or_else(|| self.missing(&func.name))?;
-		let closure = host_closure(self.types.clone(), func.clone(), f, pending.clone(), hosts.clone(), self.state.clone());
+		let closure = host_closure(self.types.clone(), func.clone(), f, pending.clone(), hosts.clone(), self.state.clone(), self.id);
 		let js = variadic(closure.as_ref()).into();
 		closures.push(closure);
 		Ok(js)

@@ -54,14 +54,15 @@ scenario_tests!(
 	inspect_and_permissions,
 	load_order_and_reload,
 	timeout,
-	component_resources_in_host_functions
+	component_resources_in_host_functions,
+	host_function_caller
 );
 
 /// Keeps `run_all` (used by the browser tests) compiling and in sync.
 #[test]
 fn run_all_matches() {
 	let results = block_on(scenarios::run_all(fixtures()));
-	assert_eq!(results.len(), 19);
+	assert_eq!(results.len(), 20);
 	for (name, r) in results {
 		assert!(r.is_ok(), "{name}: {r:?}");
 	}

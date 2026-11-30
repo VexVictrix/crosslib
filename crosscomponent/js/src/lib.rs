@@ -23,8 +23,13 @@ impl RawRuntime {
 	}
 
 	#[wasm_bindgen(js_name = hostFunc)]
-	pub fn host_func(&self, interface: &str, name: &str, f: Function) -> Result<(), JsValue> {
-		self.now()?.host_func_js(interface, name, f).map_err(to_js)?;
+	pub fn host_func(&self, interface: &str, name: &str, f: Function, with_caller: bool) -> Result<(), JsValue> {
+		let mut rt = self.now()?;
+		match with_caller {
+			true => rt.host_func_js_with_caller(interface, name, f),
+			false => rt.host_func_js(interface, name, f),
+		}
+		.map_err(to_js)?;
 		Ok(())
 	}
 

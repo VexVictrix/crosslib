@@ -7,7 +7,7 @@
 //! store's proxy table, whose entries hold the owner component's `ResourceAny`. Values are
 //! translated on every cross-component call (see `Mover`).
 
-use crate::{ComponentId, Config, DropFn, Error, HostDefs, HostFn, InterfaceName, Output, Resource, Val};
+use crate::{CallerHostFn, ComponentId, Config, DropFn, Error, HostDefs, InterfaceName, Output, Resource, Val};
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque},
 	sync::{Arc, Mutex, TryLockError},
@@ -756,7 +756,7 @@ fn output(wasi: &mut wasmtime_wasi::WasiCtxBuilder, out: Output, stderr: bool) -
 
 /// Calls host function `f` for component `id`, whose store is `store`.
 fn call_host(
-	f: &HostFn,
+	f: &CallerHostFn,
 	store: &mut wasmtime::StoreContextMut<'_, Host>,
 	id: ComponentId,
 	keys: &Keys,
@@ -767,7 +767,7 @@ fn call_host(
 	let mut run = || -> Result<(), Error> {
 		let conv = &mut conv;
 		let args = args.iter().map(|v| conv.lift(v.clone(), &mut *store)).collect::<Result<Vec<_>, _>>()?;
-		let out = f(&args).map_err(Error::Host)?;
+		let out = f(id, &args).map_err(Error::Host)?;
 		if out.len() != results.len() {
 			return Err(Error::Type(format!("host function returned {} values, expected {}", out.len(), results.len())));
 		}

@@ -581,11 +581,13 @@ export async function cachePut(key, source, imports, core) {
  * The function sees component-defined resources as their owners' objects, as `call_js`
  * returns them, and what it returns is expressed for the component.
  */
-export function hostJs(f, owned, escaping, state) {
+export function hostJs(f, owned, escaping, state, caller) {
 	return function (...args) {
 		// Owned host handles passed to the host are the host's now (see `owned_handles`).
 		for (const [i, key] of owned) hostRep(args[i], key, true);
 		args = args.map((x, i) => canonical(x, escaping.includes(i)));
+		// `host_func_js_with_caller`: the calling component's id comes first.
+		if (caller !== undefined) args.unshift(caller);
 		try {
 			return express(f.apply(this, args), state, true);
 		} catch (e) {

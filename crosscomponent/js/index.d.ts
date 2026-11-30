@@ -80,6 +80,12 @@ export interface ComponentInfo {
 	requires: string[];
 }
 
+/** Options for `Runtime.hostFunc`. */
+export interface HostFuncOptions {
+	/** Pass the calling component's id before the arguments. */
+	withCaller?: boolean;
+}
+
 /** Loaded components, the host's functions and resource types, and the links between them. */
 export declare class Runtime {
 	private constructor();
@@ -92,8 +98,11 @@ export declare class Runtime {
 	 * What `fn` throws fails the component's call with a `"Host"` error. Component-defined
 	 * resources arrive as their owners' objects (as `call` returns them): owned ones are
 	 * yours, and borrowed ones are only valid during the call.
+	 *
+	 * With `{ withCaller: true }`, `fn` is called with the calling component's id first,
+	 * then the arguments.
 	 */
-	hostFunc(iface: string, name: string, fn: (...args: any[]) => any): this;
+	hostFunc(iface: string, name: string, fn: (...args: any[]) => any, options?: HostFuncOptions): this;
 	/** Defines resource type `name` of host interface `iface`; `drop(rep)` runs when a component drops its handle. */
 	hostResource(iface: string, name: string, drop?: (rep: number) => void): ResourceType;
 	/** Loads, links and instantiates a component. Resolves to its id. */

@@ -48,6 +48,17 @@ const tests = {
 		eq(rt.exports(p), ["test:fixtures/math@0.1.0"], "exports");
 	},
 
+	async "host functions told their caller"() {
+		const rt = await Runtime.create();
+		const seen = [];
+		rt.hostFunc("test:fixtures/log", "log", (caller, msg) => void seen.push([caller, msg]), { withCaller: true });
+		const a = await rt.load("provider", await wasm("provider"));
+		const b = await rt.load("provider", await wasm("provider"));
+		await rt.call(b, MATH, "greet", ["b"]);
+		await rt.call(a, MATH, "greet", ["a"]);
+		eq(seen, [[b, "greeting b"], [a, "greeting a"]], "callers");
+	},
+
 	async "linking, batches and reload"() {
 		const rt = await Runtime.create();
 		rt.hostFunc("test:fixtures/log", "log", () => {});
