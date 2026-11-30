@@ -66,6 +66,8 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
   offline use or a strict CSP.
 - **Caching:** transpiled components are cached in memory and in IndexedDB
   (`setPersistentCache(false)` turns that off).
+- **Pre-transpiled components** (made with the `crosscomponent-pretranspile` crate) load
+  like components, without transpiling in the page.
 - **Concurrency:** operations run one at a time. A synchronous method called while one is
   running throws `"Busy"`.
 

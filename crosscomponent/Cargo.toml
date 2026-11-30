@@ -7,9 +7,13 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["bindgen"]
+default = ["bindgen", "transpiler"]
 # The `bindgen!` macro: typed bindings generated from WIT.
 bindgen = ["dep:crosscomponent-macro"]
+# Browsers: transpile components in-process (jco's Rust core, most of the browser build's
+# size). Without it, browsers only load components pre-transpiled ahead of time with the
+# crosscomponent-pretranspile crate (pretranspile/). No effect natively.
+transpiler = ["dep:js-component-bindgen"]
 
 [dependencies]
 # Cache keys: the SHA-256 of a component's bytes (components are untrusted).
@@ -30,7 +34,7 @@ tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 # The Rust core of jco: transpiles components to JavaScript + core modules in-process.
-js-component-bindgen = { version = "2.20", default-features = false, features = ["transpile-bindgen", "wit-parser-259", "external-runtime"] }
+js-component-bindgen = { version = "2.20", default-features = false, features = ["transpile-bindgen", "wit-parser-259", "external-runtime"], optional = true }
 heck = "0.5"
 js-sys = "0.3"
 wasm-bindgen = "0.2"

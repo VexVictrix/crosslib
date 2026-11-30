@@ -7,9 +7,10 @@ runtime, with one Rust API natively and in the browser. Components are **untrust
 | Backend | Selected when | Status |
 |---|---|---|
 | Native | not `wasm32-unknown-unknown` | working: wasmtime + wasmtime-wasi |
-| Web | `wasm32-unknown-unknown` | working: jco's transpiler compiled into the host + preview2-shim |
+| Web | `wasm32-unknown-unknown` | working: jco's transpiler compiled into the host (or components pre-transpiled ahead of time) + preview2-shim |
 
-`js/` is the JavaScript SDK (npm package `crosscomponent`): the browser backend compiled
+`pretranspile/` is the crate `crosscomponent-pretranspile`, which transpiles components
+ahead of time for browser hosts built without the transpiler. `js/` is the JavaScript SDK (npm package `crosscomponent`): the browser backend compiled
 with wasm-bindgen behind a JS API, so the linking rules live in one place.
 
 ## API
@@ -29,6 +30,7 @@ rt.load_all_with(&[(name, &bytes, Config)]).await
 rt.set_provider("ns:pkg/iface", Some("name"))             // choose among exporters
 rt.reload(id, &bytes).await                               // same id; dependents re-linked
 inspect(&bytes) -> ComponentInfo                          // imports/exports, without loading
+crosscomponent_pretranspile::pretranspile(&bytes)         // for browsers, ahead of time
 rt.unload(id)                                             // Err(InUse) if others link to it
 rt.unload_with_dependents(id) -> Vec<ComponentId>         // dependents first
 rt.components(), rt.exports(id), rt.dependencies(id), rt.stdout(id), rt.stderr(id)
@@ -238,8 +240,8 @@ its canonical-ABI implementation and semantics instead of writing our own.
   files. The generated JS is imported from a Blob URL (`web.js`), and core modules are
   compiled from the transpiler's output when the generated code asks for them. The host
   needs no JS tooling or CDN for this step.
-  - **Size:** the test harness is 9.4 MB of wasm, 1.6 MB gzipped, and the transpiler is
-    most of it.
+  - **Size:** the test harness is 10.2 MB of wasm, 1.8 MB gzipped, and the transpiler is
+    most of it: without it (below), 3.2 MB and 0.6 MB.
   - **Fast path:** transpiling uses `perf_sync_fast_path`, which skips per-call task
     bookkeeping in components where nothing can observe it (one instance, no async). It
     halves the generated JS (provider fixture: 308 KB to 140 KB) and the time per call
@@ -274,6 +276,29 @@ its canonical-ABI implementation and semantics instead of writing our own.
   - **First load,** for the provider fixture:
     - **First visit:** about 125 ms, mostly the transpiler's cold first run.
     - **Later visits, from IndexedDB:** about 34 ms.
+- **Pre-transpiled components** (`pretranspiled.rs`, crate `crosscomponent-pretranspile`).
+  The `transpiler` feature (default) is what carries js-component-bindgen. Without it, a
+  host loads only components transpiled ahead of time with `pretranspile`, and `load`
+  refuses others with `Error::Unsupported`.
+  - **Format:** a header (`\0ccj`, not wasm's `\0asm`) and a format version, then the
+    generated JS, its import keys, the core modules, and the component's WIT encoded as
+    a WIT package (`wit_component::encode`) with the world's name.
+  - **Readers:** `load`, `inspect`, `load_all` and `reload` recognise the header, and
+    read the WIT from the package instead of the component. So linking, value
+    conversion and `allow_imports` work the same.
+  - **Natively:** wasmtime needs the component itself, so `load` refuses a pre-transpiled
+    one with `Error::Invalid`.
+  - **Same code:** the crate includes crosscomponent's `transpile.rs`, `jsfix.rs` and
+    `pretranspiled.rs` by `#[path]`, so its output is what the browser would make. It's
+    a separate crate because a feature that pulled js-component-bindgen into native
+    builds would add two more copies of wasmtime-environ (about 35 s to a debug build),
+    and Cargo can't enable a dependency for one target only.
+  - **Caching:** loads are cached in memory by the SHA-256 of the pre-transpiled bytes
+    (not anything they claim). They aren't stored in IndexedDB: nothing is transpiled.
+  - **Versions:** bump `pretranspiled::VERSION` with `CACHE_FORMAT`. A loader refuses
+    other versions with a message asking for the component to be pre-transpiled again.
+  - **jco's runtime:** it's always bundled, since `set_jco_runtime_url` is a runtime
+    setting.
 - **Types.** The component's WIT is decoded with `wit-parser` 0.259 (the version
   js-component-bindgen uses), so converting between `Val` and JS follows the declared types:
   a JS number becomes a `u32`, `f32` and so on according to the signature.
@@ -497,8 +522,14 @@ web-test/build.sh
 node web-test/run.mjs
 ```
 
-`build.sh` builds the fixtures, runs wasm-bindgen 0.2.130, and vendors the shim and jco's
+`build.sh` builds the fixtures and pre-transpiles them, builds the harness twice (with the
+transpiler into `pkg/`, without it into `pkg-lean/`), runs wasm-bindgen 0.2.130, and vendors the shim and jco's
 runtime. Every scenario runs on both backends, `typed_bindings` included.
+`run.mjs --lean` runs the lean build on the pre-transpiled fixtures (every scenario,
+plus a check that plain components are refused). The full build also links a
+pre-transpiled provider to a consumer it transpiles.
+`pretranspile/tests` checks natively that each fixture pre-transpiles, with the same
+`inspect` result as the component.
 `run.mjs --runtime` runs them with the shared jco runtime, and `run.mjs --bench` times
 loads and calls instead. `run.mjs --reload` runs the page twice in one browser profile, the
 second time with a warm IndexedDB cache. A browser-only check (`persistent_transpile_cache`)
@@ -523,8 +554,8 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
 1. ✅ Native backend, dynamic linking, unloading, sandbox config, fixtures + tests.
 2. ✅ Web backend (jco transpiler in-process + preview2-shim), same scenarios in Chromium.
    Transpiling uses the fast path, results are cached in memory and in IndexedDB, and a
-   shared jco runtime is opt-in. Next: a feature to drop the transpiler for hosts that ship
-   pre-transpiled components.
+   shared jco runtime is opt-in. Hosts that ship components pre-transpiled
+   (`crosscomponent-pretranspile`) can leave the transpiler out (feature `transpiler`).
 3. ✅ Resources across components (proxies natively, wrappers in browsers), resources
    defined by the host, and component-defined resources held by the host as `Val`s.
    Component resources also work as host function parameters and results.

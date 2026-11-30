@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the fixtures, the test harness (wasm-bindgen CLI 0.2.130 required; override with
-# WASM_BINDGEN) and vendors @bytecodealliance/preview2-shim so tests run offline.
+# Builds the fixtures and their pre-transpiled forms, the test harness with and without the
+# transpiler (pkg/, pkg-lean/; wasm-bindgen CLI 0.2.130 required, override with
+# WASM_BINDGEN), and vendors @bytecodealliance/preview2-shim so tests run offline.
 set -euo pipefail
 cd "$(dirname "$0")"
 WASM_BINDGEN=${WASM_BINDGEN:-wasm-bindgen}
@@ -8,8 +9,19 @@ SHIM_VERSION=0.32.0
 CM_RUNTIME_VERSION=0.0.3
 
 (cd ../fixtures && cargo build --release --target wasm32-wasip2)
+(cd ../.. && cargo build -q -p crosscomponent-pretranspile)
+mkdir -p ../fixtures/target/pretranspiled
+for f in ../fixtures/target/wasm32-wasip2/release/*.wasm; do
+	../../target/debug/crosscomponent-pretranspile "$f" "../fixtures/target/pretranspiled/$(basename "$f")"
+done
+
+cargo build --release --target wasm32-unknown-unknown --no-default-features
+"$WASM_BINDGEN" --target web --out-dir pkg-lean target/wasm32-unknown-unknown/release/web_test.wasm
 cargo build --release --target wasm32-unknown-unknown
 "$WASM_BINDGEN" --target web --out-dir pkg target/wasm32-unknown-unknown/release/web_test.wasm
+for p in pkg pkg-lean; do
+	echo "$p: $(wc -c < $p/web_test_bg.wasm) bytes, $(gzip -9c $p/web_test_bg.wasm | wc -c) gzipped"
+done
 
 if [ ! -f vendor/preview2-shim/package.json ] || ! grep -q "\"version\": \"$SHIM_VERSION\"" vendor/preview2-shim/package.json; then
 	rm -rf vendor && mkdir -p vendor

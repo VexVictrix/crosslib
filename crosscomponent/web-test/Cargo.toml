@@ -9,8 +9,14 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["transpiler"]
+# Off (`--no-default-features`): the lean build, which runs the scenarios on pre-transpiled
+# fixtures (see build.sh).
+transpiler = ["crosscomponent/transpiler"]
+
 [dependencies]
-crosscomponent = { path = ".." }
+crosscomponent = { path = "..", default-features = false, features = ["bindgen"] }
 crossfetch = { path = "../../crossfetch" }
 # Must match the wasm-bindgen CLI version used by build.sh.
 wasm-bindgen = "=0.2.130"

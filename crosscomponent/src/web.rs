@@ -1,5 +1,6 @@
 //! Browser backend: components are transpiled to JavaScript + core modules in-process with
-//! js-component-bindgen (the Rust core of jco), then instantiated by the browser. Values are
+//! js-component-bindgen (the Rust core of jco), or ahead of time with `pretranspile`, then
+//! instantiated by the browser. Values are
 //! converted between `Val` and jco's JavaScript conventions using the component's WIT,
 //! decoded with wit-parser. See DESIGN.md.
 
@@ -8,8 +9,8 @@ use crate::{
 	Val,
 	limits::{self, Limits},
 };
+use crate::pretranspiled::{self, Pretranspiled};
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
-use js_component_bindgen::{InstantiationMode, TranspileConfig, TranspileOpts, transpile_with_config};
 use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
 use std::{
 	cell::{Cell, RefCell},
@@ -20,7 +21,6 @@ use wasm_bindgen::{JsCast, prelude::*};
 use wit_parser::{
 	Function as WitFunc, FunctionKind, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId, TypeOwner, WorldId,
 	WorldItem, WorldKey,
-	decoding::{DecodedWasm, decode},
 };
 
 #[wasm_bindgen(module = "/src/web.js")]
@@ -181,7 +181,9 @@ fn count(which: usize) {
 	});
 }
 
-/// Bump when the transpile options or `jsfix` change, so stale IndexedDB entries are ignored.
+/// Bump when the transpile options or `jsfix` change, so stale IndexedDB entries are ignored
+/// (and bump `pretranspiled::VERSION` with it).
+#[cfg(feature = "transpiler")]
 const CACHE_FORMAT: u32 = 1;
 
 pub fn set_jco_runtime_url(url: Option<&str>) {
@@ -201,8 +203,48 @@ struct Transpiled {
 	core: Vec<(String, Vec<u8>)>,
 }
 
+/// The transpiled component cached under `key`, if any.
+fn cached(key: &str) -> Option<Rc<Transpiled>> {
+	let t = TRANSPILED.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone()))?;
+	count(0);
+	Some(t)
+}
+
+/// Caches `t` under `key`.
+fn remember(key: String, t: &Rc<Transpiled>) {
+	TRANSPILED.with(|c| {
+		let mut c = c.borrow_mut();
+		if c.len() == TRANSPILED_CACHE {
+			c.pop_front();
+		}
+		c.push_back((key, t.clone()));
+	});
+}
+
+/// Imports the JavaScript of a pre-transpiled component, or reuses it for the same bytes.
+async fn from_pretranspiled(name: &str, bytes: &[u8], p: Pretranspiled) -> Result<Rc<Transpiled>, Error> {
+	// Keyed by what was loaded, not by anything the (untrusted) bytes claim.
+	let key = format!("pretranspiled:{}", crate::sha256_hex(bytes));
+	if let Some(t) = cached(&key) {
+		return Ok(t);
+	}
+	let module = import_source(&p.source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
+	let t = Rc::new(Transpiled { module, imports: p.imports, core: p.core });
+	remember(key, &t);
+	Ok(t)
+}
+
+/// Without the transpiler, browsers only load pre-transpiled components.
+#[cfg(not(feature = "transpiler"))]
+async fn transpiled(name: &str, _: &[u8]) -> Result<Rc<Transpiled>, Error> {
+	Err(Error::Unsupported(format!(
+		"{name}: loading a component in a browser needs crosscomponent's `transpiler` feature; load one made with `pretranspile` instead"
+	)))
+}
+
 /// Transpiles `bytes` and imports the generated JS, or reuses an earlier result for the
 /// same bytes and runtime URL: from memory, or from IndexedDB in an earlier page visit.
+#[cfg(feature = "transpiler")]
 async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let runtime = JCO_RUNTIME_URL.with(|u| u.borrow().clone());
 	let key = format!(
@@ -211,8 +253,7 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 		crate::sha256_hex(bytes),
 		runtime.as_deref().unwrap_or("")
 	);
-	if let Some(t) = TRANSPILED.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
-		count(0);
+	if let Some(t) = cached(&key) {
 		return Ok(t);
 	}
 	let persistent = PERSISTENT.with(Cell::get);
@@ -220,7 +261,7 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let (source, imports, core, from_disk) = match stored {
 		Some((source, imports, core)) => (source, imports, core, true),
 		None => {
-			let (source, imports, core) = transpile_now(name, bytes, runtime)?;
+			let (source, imports, core) = crate::transpile::transpile_now(name, bytes, runtime)?;
 			(source, imports, core, false)
 		}
 	};
@@ -232,47 +273,15 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	}
 	count(if from_disk { 1 } else { 2 });
 	let t = Rc::new(Transpiled { module, imports, core });
-	TRANSPILED.with(|c| {
-		let mut c = c.borrow_mut();
-		if c.len() == TRANSPILED_CACHE {
-			c.pop_front();
-		}
-		c.push_back((key, t.clone()));
-	});
+	remember(key, &t);
 	Ok(t)
 }
 
-type Parts = (String, Vec<String>, Vec<(String, Vec<u8>)>);
-
-/// Transpiles `bytes`: the generated JS (fixed up, see `jsfix`), its import keys, and the
-/// core modules.
-fn transpile_now(name: &str, bytes: &[u8], runtime: Option<String>) -> Result<Parts, Error> {
-	let opts = TranspileOpts {
-		name: "guest".into(),
-		instantiation_mode: Some(InstantiationMode::Async),
-		no_typescript: true,
-		nodejs_compat_disabled: true,
-		base64_cutoff: 0,
-		..Default::default()
-	};
-	// The fast path skips per-call task bookkeeping where nothing can observe it.
-	let mut cfg = TranspileConfig::builder().opts(opts).perf_sync_fast_path(true).build();
-	if runtime.is_some() {
-		cfg.cm_runtime_sync_imports = Some(true);
-	}
-	cfg.cm_runtime_es_module = runtime;
-	let out = transpile_with_config(bytes, cfg).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))?;
-	let js = out
-		.files
-		.iter()
-		.find(|(n, _)| n.ends_with(".js"))
-		.ok_or_else(|| Error::Invalid(format!("{name}: transpiling produced no JavaScript")))?;
-	let source = crate::jsfix::fix_loop_closures(&String::from_utf8_lossy(&js.1));
-	let core = out.files.into_iter().filter(|(n, _)| n.ends_with(".wasm")).collect();
-	Ok((source, out.imports, core))
-}
+#[cfg(feature = "transpiler")]
+use crate::transpile::Parts;
 
 /// A record from IndexedDB, or `None` if there is none or it doesn't have the right shape.
+#[cfg(feature = "transpiler")]
 fn from_record(record: &JsValue) -> Option<Parts> {
 	if record.is_null() || record.is_undefined() {
 		return None;
@@ -358,14 +367,21 @@ impl Runtime {
 		host: &HostDefs,
 		fixed_id: Option<ComponentId>,
 	) -> Result<ComponentId, Error> {
-		let types = match decode(bytes).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))? {
-			DecodedWasm::Component(resolve, world) => {
-				let handles = host_handles(&resolve, host);
-				Rc::new(Types { resolve, world, handles })
-			}
-			DecodedWasm::WitPackage(..) => return Err(Error::Invalid(format!("{name}: a WIT package, not a component"))),
+		let pre = match pretranspiled::is(bytes) {
+			true => Some(Pretranspiled::decode(bytes).map_err(|e| crate::prefix(name, e))?),
+			false => None,
 		};
-		let transpiled = transpiled(name, bytes).await?;
+		let (resolve, world) = match &pre {
+			Some(p) => p.world(),
+			None => pretranspiled::world_of(bytes),
+		}
+		.map_err(|e| crate::prefix(name, e))?;
+		let handles = host_handles(&resolve, host);
+		let types = Rc::new(Types { resolve, world, handles });
+		let transpiled = match pre {
+			Some(p) => from_pretranspiled(name, bytes, p).await?,
+			None => transpiled(name, bytes).await?,
+		};
 
 		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
 		let timeout = config.timeout.map_or(JsValue::NULL, |t| JsValue::from_f64(t.as_secs_f64() * 1000.0));

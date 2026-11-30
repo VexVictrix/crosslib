@@ -645,6 +645,9 @@ impl Runtime {
 
 	/// Compiles `bytes`, or reuses the compiled component for the same bytes.
 	fn compile(&mut self, name: &str, bytes: &[u8]) -> Result<Component, Error> {
+		if crate::pretranspiled::is(bytes) {
+			return Err(Error::Invalid(format!("{name}: pre-transpiled for browsers; natively, load the component itself")));
+		}
 		let key = crate::sha256_hex(bytes);
 		if let Some((_, c)) = self.compiled.iter().find(|(k, _)| *k == key) {
 			return Ok(c.clone());
