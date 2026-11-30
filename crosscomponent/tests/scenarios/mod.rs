@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Fixture name -> component bytes (see fixtures/).
 pub type Fixtures = HashMap<&'static str, Vec<u8>>;
-pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user"];
+pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user", "toplevel"];
 
 macro_rules! ensure {
 	($cond:expr, $($msg:tt)+) => {
@@ -43,6 +43,7 @@ macro_rules! fixture_bindings {
 fixture_bindings!(provider_world, "provider");
 fixture_bindings!(host_mod_world, "host-mod");
 fixture_bindings!(counter_world, "counter-provider");
+fixture_bindings!(toplevel_world, "toplevel");
 
 fn capture() -> Config {
 	Config { stdout: Output::Capture, stderr: Output::Capture, ..Config::default() }
@@ -477,6 +478,44 @@ pub async fn same_component_twice(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// Functions imported and exported at the top level of a world, untyped and typed. The
+/// host provides top-level imports as its `""` interface.
+pub async fn top_level_functions(f: &Fixtures) -> Result {
+	let logged = Arc::new(Mutex::new(Vec::new()));
+	let mut rt = runtime(false);
+	rt.host_func("", "scale", |args| match args {
+		[Val::U32(x)] => Ok(vec![Val::U32(x * 10)]),
+		other => Err(format!("scale {other:?}")),
+	})
+	.unwrap();
+	let l = logged.clone();
+	rt.host_func("", "log-line", move |args| {
+		l.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_string());
+		Ok(vec![])
+	})
+	.unwrap();
+	let id = ok!(rt.load("toplevel", &f["toplevel"]).await);
+	let out = ok!(rt.call(id, "", "run", &[Val::U32(4)]).await);
+	ensure!(out == [Val::from("40")], "run {out:?}");
+	ensure!(*logged.lock().unwrap() == ["scaled 4 to 40"], "log {:?}", logged.lock().unwrap());
+
+	struct Host;
+	impl toplevel_world::Host for Host {
+		fn log_line(&self, _msg: String) -> std::result::Result<(), String> {
+			Ok(())
+		}
+		fn scale(&self, x: u32) -> std::result::Result<u32, String> {
+			Ok(x + 1)
+		}
+	}
+	let mut rt = runtime(false);
+	ok!(toplevel_world::add_to_runtime(&mut rt, Arc::new(Host)));
+	let id = ok!(rt.load("toplevel", &f["toplevel"]).await);
+	let out = ok!(toplevel_world::Exports::from(id).run(&mut rt, 4).await);
+	ensure!(out == "5", "typed run {out:?}");
+	Ok(())
+}
+
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
 	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
 		Ok([Val::U32(n)]) => Ok(*n),
@@ -501,5 +540,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("typed_bindings", typed_bindings(f).await),
 		("component_resources_as_vals", component_resources_as_vals(f).await),
 		("same_component_twice", same_component_twice(f).await),
+		("top_level_functions", top_level_functions(f).await),
 	]
 }

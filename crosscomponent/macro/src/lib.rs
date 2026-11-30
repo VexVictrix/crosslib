@@ -147,9 +147,20 @@ impl<'a> Gen<'a> {
 			})
 			.collect();
 		let exports = (!funcs.is_empty()).then(|| self.exports(&funcs, 0, quote!("")));
+		// Functions imported at the top level: the host's `""` interface.
+		let imported: Vec<&Function> = w
+			.imports
+			.values()
+			.filter_map(|item| match item {
+				WorldItem::Function(f) => Some(f),
+				_ => None,
+			})
+			.collect();
+		let host = (!imported.is_empty()).then(|| self.host_trait(&[], &imported, 0, quote!("")));
 		quote! {
 			#(#modules)*
 			#(#types)*
+			#host
 			#exports
 		}
 	}
@@ -426,15 +437,15 @@ impl<'a> Gen<'a> {
 	}
 
 	/// A host-function parameter: `&Handle` for a top-level `borrow`, the owned type otherwise.
-	fn host_param(&self, t: &Type) -> (TokenStream, bool) {
+	fn host_param(&self, t: &Type, depth: usize) -> (TokenStream, bool) {
 		if let Type::Id(id) = t {
 			let def = &self.r.types[*id];
 			if let (None, TypeDefKind::Handle(Handle::Borrow(r))) = (&def.name, &def.kind) {
-				let inner = self.id_ty(*r, IFACE_DEPTH, Mode::Owned);
+				let inner = self.id_ty(*r, depth, Mode::Owned);
 				return (quote!(&#inner), true);
 			}
 		}
-		(self.ty(t, IFACE_DEPTH, Mode::Owned), false)
+		(self.ty(t, depth, Mode::Owned), false)
 	}
 
 	fn resource_name(&self, id: TypeId) -> &str {
@@ -459,40 +470,50 @@ impl<'a> Gen<'a> {
 
 	fn host(&self, id: InterfaceId) -> TokenStream {
 		let iface = &self.r.interfaces[id];
+		let resources = iface
+			.types
+			.iter()
+			.filter(|(_, tid)| matches!(self.r.types[**tid].kind, TypeDefKind::Resource))
+			.map(|(n, _)| n.as_str())
+			.collect::<Vec<_>>();
+		let funcs: Vec<&Function> = iface.functions.values().collect();
+		self.host_trait(&resources, &funcs, IFACE_DEPTH, quote!(NAME))
+	}
+
+	/// The `Host` trait and `add_to_runtime` for functions (and resources) the host provides
+	/// under interface name `name`, generated in a module `depth` levels deep.
+	fn host_trait(&self, resources: &[&str], funcs: &[&Function], depth: usize, name: TokenStream) -> TokenStream {
 		let tp = quote!(::crosscomponent::typed);
 		let mut decls = Vec::new();
 		let mut regs = Vec::new();
 
-		for (rname, &tid) in &iface.types {
-			if !matches!(self.r.types[tid].kind, TypeDefKind::Resource) {
-				continue;
-			}
+		for rname in resources {
 			let handle = upper(rname);
 			let drop = format_ident!("{}_drop", rname.to_snake_case());
 			let doc = format!("Called when a component drops a `{rname}` handle it owns, or is unloaded while holding it.");
 			decls.push(quote!(#[doc = #doc] fn #drop(&self, handle: #handle);));
 			regs.push(quote! {{
 				let h = host.clone();
-				rt.host_resource(NAME, #rname, move |rep| h.#drop(#handle::new(rep)))?;
+				rt.host_resource(#name, #rname, move |rep| h.#drop(#handle::new(rep)))?;
 			}});
 		}
 
-		for f in iface.functions.values() {
+		for f in funcs {
 			let Some(method) = self.method_name(f) else { continue };
 			let mut params = Vec::new();
 			let mut lets = Vec::new();
 			let mut call = Vec::new();
 			for p in &f.params {
 				let pid = param_ident(&p.name);
-				let (pty, borrowed) = self.host_param(&p.ty);
+				let (pty, borrowed) = self.host_param(&p.ty, depth);
 				params.push(quote!(#pid: #pty));
-				let owned = self.ty(&p.ty, IFACE_DEPTH, Mode::Owned);
+				let owned = self.ty(&p.ty, depth, Mode::Owned);
 				lets.push(quote!(let #pid: #owned = #tp::rt::arg(&mut args)?;));
 				call.push(if borrowed { quote!(&#pid) } else { quote!(#pid) });
 			}
 			let (ret, reply) = match &f.result {
 				Some(t) => {
-					let t = self.ty(t, IFACE_DEPTH, Mode::Owned);
+					let t = self.ty(t, depth, Mode::Owned);
 					(t, quote!(Ok(::std::vec![#tp::IntoVal::into_val(r, &cx).map_err(|e| e.to_string())?])))
 				}
 				None => (quote!(()), quote!({ let () = r; Ok(::std::vec::Vec::new()) })),
@@ -506,7 +527,7 @@ impl<'a> Gen<'a> {
 			regs.push(quote! {{
 				let h = host.clone();
 				let cx = rt.typed_cx();
-				rt.host_func(NAME, #wit_name, move |args: &[::crosscomponent::Val]| {
+				rt.host_func(#name, #wit_name, move |args: &[::crosscomponent::Val]| {
 					let mut args = args.iter().cloned();
 					#(#lets)*
 					let r = h.#method(#(#call),*)?;

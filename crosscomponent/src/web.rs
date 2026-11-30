@@ -360,6 +360,17 @@ impl Runtime {
 				get(wasi.as_ref().unwrap(), key)
 			} else {
 				let unresolved = || Error::UnresolvedImport { component: name.to_string(), import: key.clone() };
+				if let Some(func) = types.world_import_func(key) {
+					// A function imported at the top level of the world: from the host's `""`
+					// interface, as `{ default: f }` (jco's convention).
+					let f = host.interface(&InterfaceName::parse("")?).and_then(|i| i.func(key)).ok_or_else(unresolved)?;
+					let closure = host_closure(types.clone(), func.clone(), f, self.pending.clone(), self.hosts.clone());
+					let obj = Object::new();
+					set(&obj, "default", &variadic(closure.as_ref()));
+					closures.push(closure);
+					set(&imports, key, &obj);
+					continue;
+				}
 				let base = InterfaceName::parse(key)?.base;
 				let (wanted, iface) = types
 					.import_interfaces()
@@ -574,6 +585,13 @@ impl Types {
 
 	fn export_interfaces(&self) -> impl Iterator<Item = (InterfaceName, wit_parser::InterfaceId)> + '_ {
 		self.interfaces(self.resolve.worlds[self.world].exports.iter())
+	}
+
+	fn world_import_func(&self, name: &str) -> Option<&WitFunc> {
+		self.resolve.worlds[self.world].imports.iter().find_map(|(key, item)| match (key, item) {
+			(WorldKey::Name(n), WorldItem::Function(f)) if n == name => Some(f),
+			_ => None,
+		})
 	}
 
 	fn world_export_func(&self, name: &str) -> Option<&WitFunc> {

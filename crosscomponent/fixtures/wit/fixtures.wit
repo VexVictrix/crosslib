@@ -127,3 +127,10 @@ world host-mod-user {
   import keeper;
   export app;
 }
+
+/// Imports and exports functions at the top level of the world, not through an interface.
+world toplevel {
+  import log-line: func(msg: string);
+  import scale: func(x: u32) -> u32;
+  export run: func(x: u32) -> string;
+}

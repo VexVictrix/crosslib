@@ -59,7 +59,12 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
    A resource lives in its owner. Everyone else holds a stand-in, and dropping the last
    stand-in runs the owner's destructor. When a component is unloaded, the resources it
    still holds are dropped in their owners.
-6. **Host resources.** `host_resource` defines a resource type in a host interface.
+6. **Top-level functions.** Functions a world imports directly (`import log: func(..)`)
+   come from the host's `""` interface: `rt.host_func("", "log", ..)`. Functions it
+   exports directly are called with `rt.call(id, "", "run", ..)`. Typed bindings put
+   them in a root `Host` trait / `Exports`. Top-level imports are only linked to the host,
+   never to another component's top-level exports.
+7. **Host resources.** `host_resource` defines a resource type in a host interface.
    - **Handles:** `Val::Resource` values carrying a `u32` rep that the host chooses
      (an id, or an index into its own table).
    - **Functions:** ordinary `host_func`s under their WIT names, `[constructor]entity`,
@@ -72,7 +77,7 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
    - **Between components:** host handles pass between components as-is, because the type
      is the same everywhere.
    - **`Runtime::call`:** host handles can be passed in and returned.
-7. **Component resources held by the host.** A `Runtime::call` result can be a
+8. **Component resources held by the host.** A `Runtime::call` result can be a
    component-defined resource: a `Val::Resource` the host now owns, with a
    `ResourceType` for that type and a `rep` the runtime assigned.
    - **Calls:** `Runtime::call` also calls a resource's functions by their WIT names
@@ -85,13 +90,12 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
      when the last clone goes.
    - **`Val` is not `Send`** on any target, because in the browser a handle holds a JS
      object.
-8. **Not yet supported:**
+9. **Not yet supported:**
    - component-defined resources in host functions' parameters or results (a host
      interface can only name them by `use`-ing a component's interface);
    - a component passing *its own* resources to a component it imports (that component
      can't name the type);
    - futures and streams;
-   - functions imported at the top level of a component rather than through an interface.
 
    WASI's own resources work, because they never leave the component's sandbox.
 

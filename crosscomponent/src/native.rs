@@ -339,8 +339,22 @@ impl Runtime {
 				continue;
 			}
 			let unresolved = || Error::UnresolvedImport { component: name.to_string(), import: import.to_string() };
-			let ComponentItem::ComponentInstance(inst) = item.ty else {
-				return Err(Error::Unsupported(format!("{name}: import {import} is not an interface")));
+			let inst = match item.ty {
+				ComponentItem::ComponentInstance(inst) => inst,
+				// A function imported at the top level of the world: from the host's `""` interface.
+				ComponentItem::ComponentFunc(_) => {
+					let f = host
+						.interface(&InterfaceName::parse("")?)
+						.and_then(|i| i.func(import))
+						.ok_or_else(unresolved)?;
+					let keys = self.keys.clone();
+					linker
+						.root()
+						.func_new(import, move |mut store, _ty, args, results| call_host(&f, &mut store, &keys, args, results))
+						.map_err(|e| Error::Invalid(e.to_string()))?;
+					continue;
+				}
+				_ => return Err(Error::Unsupported(format!("{name}: import {import} is not an interface or function"))),
 			};
 			let wanted = InterfaceName::parse(import)?;
 
