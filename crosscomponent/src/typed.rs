@@ -1,7 +1,7 @@
 //! Conversions between Rust types and [`Val`], used by the code [`bindgen!`](crate::bindgen)
 //! generates. You can also implement [`IntoVal`] / [`FromVal`] yourself.
 
-use crate::{Error, InterfaceName, ResourceType, Val};
+use crate::{Error, InterfaceName, Resource, ResourceType, Val};
 use std::{
 	collections::BTreeMap,
 	sync::{Arc, RwLock},
@@ -29,6 +29,46 @@ impl Cx {
 			.find(|(n, _)| wanted.accepts(n))
 			.and_then(|(_, r)| r.get(name).copied())
 			.ok_or_else(|| Error::Unsupported(format!("{interface}#{name} is not a resource type defined by the host")))
+	}
+}
+
+/// What a generated resource handle holds: the host's `rep` for a resource the host
+/// defines, or the [`Resource`] for one a component defines.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Handle {
+	Rep(u32),
+	Resource(Resource),
+}
+
+impl Handle {
+	/// The host's `rep`, or the id the runtime gave a component's resource.
+	pub fn rep(&self) -> u32 {
+		match self {
+			Handle::Rep(rep) => *rep,
+			Handle::Resource(r) => r.rep(),
+		}
+	}
+
+	/// As an owned or borrowed handle of resource `name` of `interface`.
+	#[doc(hidden)]
+	pub fn to_val(&self, cx: &Cx, interface: &str, name: &str, owned: bool) -> Result<Val, Error> {
+		match self {
+			Handle::Rep(rep) => {
+				let ty = cx.resource(interface, name)?;
+				Ok(if owned { ty.own(*rep) } else { ty.borrow(*rep) })
+			}
+			Handle::Resource(r) => Ok(Val::Resource(if owned { r.clone() } else { r.borrow() })),
+		}
+	}
+}
+
+impl FromVal for Handle {
+	fn from_val(v: Val) -> Result<Self, Error> {
+		match v {
+			Val::Resource(r) if r.is_component_defined() => Ok(Handle::Resource(r)),
+			Val::Resource(r) => Ok(Handle::Rep(r.rep())),
+			other => Err(mismatch("resource handle", &other)),
+		}
 	}
 }
 

@@ -278,6 +278,7 @@ export function linkInterface(iface, p, c) {
 export function disposeOwned(state) {
 	for (const r of state.owned) {
 		const w = r.deref();
+		if (w !== undefined && ESCAPED.has(w)) continue;
 		try {
 			w?.[symbolDispose]();
 		} catch {}
@@ -397,4 +398,47 @@ export function hostRep(o, key, take) {
 	if (o == null || typeof o !== "object" || o[HOST_KEY] !== key) return undefined;
 	if (take) release(o);
 	return o[HOST_REP];
+}
+
+// ---- Component-defined resources held by the host ----
+
+/** Wrappers whose resource left their component (now held by the host). */
+const ESCAPED = new WeakSet();
+const GUEST_KEYS = new WeakMap();
+/** Keys for component-defined resource types, apart from host types (which count from 0). */
+let nextGuestKey = 0x40000000;
+
+/**
+ * For a resource object a component returned to the host: `{ obj, key }` with the owner's
+ * object and the key of its type, or undefined if `v` isn't a component's resource.
+ */
+export function heldResource(v) {
+	if (v === null || typeof v !== "object") return undefined;
+	const real = REAL.get(v);
+	if (real !== undefined) {
+		ESCAPED.add(v);
+		v = real;
+	}
+	const cls = v.constructor;
+	if (typeof cls !== "function" || !CLASS_OWNER.has(cls)) return undefined;
+	if (!GUEST_KEYS.has(cls)) GUEST_KEYS.set(cls, nextGuestKey++);
+	return { obj: v, key: GUEST_KEYS.get(cls) };
+}
+
+/** A held resource as component `state` should see it (see `express`). */
+export function expressFor(obj, state, owned) {
+	return express(obj, state, owned);
+}
+
+/** Drops a resource the host held, in its owner. */
+export function disposeHeld(obj) {
+	const owner = CLASS_OWNER.get(obj.constructor);
+	try {
+		if (owner && typeof obj[symbolDispose] === "function") callGuarded(owner, () => obj[symbolDispose](), []);
+	} catch {}
+}
+
+/** Calls `f` in component `state`: as a constructor, or with `self` as `this`. */
+export function invoke(state, f, self, construct, args) {
+	return callGuarded(state, (...a) => (construct ? Reflect.construct(f, a) : Reflect.apply(f, self, a)), args);
 }

@@ -71,8 +71,22 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
    - **Between components:** host handles pass between components as-is, because the type
      is the same everywhere.
    - **`Runtime::call`:** host handles can be passed in and returned.
-7. **Not yet supported:**
-   - resources defined by components as `Val`s in `Runtime::call`;
+7. **Component resources held by the host.** A `Runtime::call` result can be a
+   component-defined resource: a `Val::Resource` the host now owns, with a
+   `ResourceType` for that type and a `rep` the runtime assigned.
+   - **Calls:** `Runtime::call` also calls a resource's functions by their WIT names
+     (`[constructor]counter`, `[method]counter.get` with the handle first,
+     `[static]counter.merge`).
+   - **Using a handle:** passing the handle as `own` gives it away, to the owner or to any
+     component that imports the type, and later uses fail with `Error::Type`. `borrow()`
+     lends it instead.
+   - **Clones and drops:** clones share the one resource, which is dropped in its owner
+     when the last clone goes.
+   - **`Val` is not `Send`** on any target, because in the browser a handle holds a JS
+     object.
+8. **Not yet supported:**
+   - component-defined resources in host functions' parameters or results (a host
+     interface can only name them by `use`-ing a component's interface);
    - a component passing *its own* resources to a component it imports (that component
      can't name the type);
    - futures and streams;
@@ -112,12 +126,21 @@ A component that trapped is poisoned and can only be unloaded.
   component's type or a host type with its drop callback.
   - **Linking:** a host interface's resources are defined in the linker with a
     destructor that calls the drop callback.
-  - **Values:** `to_wasmtime`/`from_wasmtime` take the store, and convert
+  - **Values:** `Conv::lower`/`Conv::lift` take the store, and convert
     `Val::Resource` to and from `ResourceDynamic`.
   - **Between components:** `Mover` passes host handles across with the same key and
     rep.
   - **Unload:** each store counts the owned host handles it holds (`held`), so unloading
     a component calls the drop callback for each one left.
+- **Component resources held by the host** use the same `Handle` as proxies: an
+  `Arc<Held>` holding the owner's `ResourceAny` and slot. `Runtime::call` converts with a
+  `Conv` that knows the component.
+  - **Lifting:** taking a result lifts the component's own resource into a new handle,
+    or takes the proxy entry for another component's resource.
+  - **Lowering:** passing a handle lowers to the owner's `ResourceAny` in the owner's
+    store, or to a proxy anywhere else (temporary for borrows). An `own` takes the handle
+    out of the `Held`, leaving it empty.
+  - **Drops:** dropping the last `Held` calls `resource_drop` in the owner.
 - Host functions convert to and from `crosscomponent::Val`. An error returned by a host
   function, or by a nested component, is carried through the guest's trap as the original
   `Error`, so the outermost caller sees `Error::Host(..)` and not a wrapped trap.
@@ -201,6 +224,15 @@ its canonical-ABI implementation and semantics instead of writing our own.
     registered with a `FinalizationRegistry`, so a component unloaded while holding them
     still releases them, once they're collected. `web-test` checks this with
     `--expose-gc`. An `own` parameter taken by the host unregisters the instance.
+- **Component resources held by the host:** `Held` keeps the owner's object `R`.
+  - **Results:** `heldResource` unwraps a wrapper a component returned and marks it
+    escaped, so `disposeOwned` skips it when that component is unloaded. It also gives
+    the type a key, from a range apart from host keys.
+  - **Arguments:** `expressFor` turns `R` into what the target component expects, either
+    `R` itself or that component's wrapper.
+  - **Drops:** the last `Held` going calls `R[Symbol.dispose]` through the owner's guard.
+  - **Resource functions:** `invoke` calls them on jco's exported class: `new C(..)`, a
+    prototype method with `this`, or a static.
 - **Patching the generated JS** (`jsfix.rs`). When a provider returns a `list` of owned
   resources, jco's glue declares the per-element `var rscN`/`var handleN` inside the
   loop. The dispose closures all capture the last element, so all but one element leaked.
@@ -263,7 +295,7 @@ code works on every backend and nothing backend-specific is generated.
   | variants, enums | enums |
   | flags | structs of `bool`s |
   | `list`, `option`, `result`, `tuple` | `Vec`, `Option`, `Result`, tuples |
-  | resources | `Handle { rep }` structs |
+  | resources | handle structs wrapping `typed::Handle` |
 
   Names follow Rust conventions, and keywords get a trailing `_`.
 - **Imported interfaces** get a `Host` trait (`&self` methods returning
@@ -272,18 +304,18 @@ code works on every backend and nothing backend-specific is generated.
   the resource's `*_drop` trait method is its drop callback. Resource functions become
   `entity_new`, `entity_move_by(&self, this: &Entity, ..)` and `entity_spawn`. A
   top-level `borrow` parameter is `&Handle`.
+- **Handles:** a handle struct wraps a `typed::Handle`, which is either the host's `rep`
+  (`Entity::new(rep)`, `e.rep()`) or a held component resource.
 - **Exported interfaces** get `Exports { id }` with an `async` method per function, which
-  converts the arguments, calls `Runtime::call` and converts the result. Functions
-  exported at the world level go in a root `Exports`.
+  converts the arguments, calls `Runtime::call` and converts the result. That includes
+  resource functions: `counter_new`, `counter_get(rt, &counter)`, `counter_merge`.
+  Functions exported at the world level go in a root `Exports`.
 - **Handles and resource types:** converting a handle into a `Val` needs its
   `ResourceType`, which only exists once `host_resource` has run. So conversions take a
   `typed::Cx` (`Runtime::typed_cx`) that looks resource types up by interface and name in
   the runtime's shared table, including types defined later.
 - **Rebuilds:** `include_str!` of every WIT file makes Cargo rebuild when the WIT changes.
 - **Limits:**
-  - In `Exports`, functions of resources defined by *components* aren't generated, since
-    those resources can't be `Val`s yet. Their handle types exist, but converting one
-    fails with `Error::Unsupported`.
   - A record field of type `borrow<T>` becomes an owned handle.
   - Async functions are skipped.
   - Generated paths use `::crosscomponent`, so the crate must be a direct dependency
@@ -322,10 +354,10 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
 2. ✅ Web backend (jco transpiler in-process + preview2-shim), same scenarios in Chromium.
    Next: a feature to drop the transpiler for hosts that ship pre-transpiled components,
    and caching transpiled output.
-3. ✅ Resources across components (proxies natively, wrappers in browsers), and resources
-   defined by the host. Next: component-defined resources as `Val`s.
-4. ✅ Typed bindings (`bindgen!`). Next: typed calls to component-defined resources, once
-   they can be `Val`s.
+3. ✅ Resources across components (proxies natively, wrappers in browsers), resources
+   defined by the host, and component-defined resources held by the host as `Val`s.
+   Next: component resources in host functions.
+4. ✅ Typed bindings (`bindgen!`), resource functions included.
 5. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
    runtime, for wall-clock timeouts.
 6. JS SDK (npm) wrapping the web backend.

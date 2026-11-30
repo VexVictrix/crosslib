@@ -45,10 +45,11 @@ pub use val::{Resource, ResourceType, Val};
 ///   with [`Error::Host`]. Resource functions are named `entity_new`, `entity_move_by`,
 ///   `entity_spawn`, and `entity_drop` is called when a component drops a handle;
 /// - **exported interfaces:** an `Exports` struct (`Exports::from(component_id)`) with an
-///   `async` method per function, calling [`Runtime::call`].
+///   `async` method per function, calling [`Runtime::call`], resource functions included
+///   (`counter_new`, `counter_increment(rt, &counter)`).
 ///
-/// Borrowed handles are `&Handle` parameters. Functions of resources that *components*
-/// define aren't generated in `Exports`, because those resources can't be values yet.
+/// Borrowed handles are `&Handle` parameters. Handles of resources the host defines are
+/// built with `Handle::new(rep)`; those a component defines come from its functions.
 #[cfg(feature = "bindgen")]
 pub use crosscomponent_macro::bindgen;
 

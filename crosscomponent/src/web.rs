@@ -66,6 +66,28 @@ extern "C" {
 	fn host_instance(proto: &JsValue, key: u32, rep: u32, owned: bool, drop: &JsValue) -> JsValue;
 	#[wasm_bindgen(js_name = hostRep)]
 	fn host_rep(o: &JsValue, key: u32, take: bool) -> JsValue;
+	#[wasm_bindgen(js_name = heldResource)]
+	fn held_resource(v: &JsValue) -> JsValue;
+	#[wasm_bindgen(js_name = expressFor)]
+	fn express_for(obj: &JsValue, state: &Object, owned: bool) -> JsValue;
+	#[wasm_bindgen(js_name = disposeHeld)]
+	fn dispose_held(obj: &JsValue);
+	#[wasm_bindgen(catch)]
+	fn invoke(state: &Object, f: &JsValue, this: &JsValue, construct: bool, args: &Array) -> Result<JsValue, JsValue>;
+}
+
+/// A component-defined resource held by the host: the owner's JS object. Disposed in its
+/// owner with the last clone of its `Resource`; `None` once given away.
+pub struct Held(RefCell<Option<JsValue>>);
+
+pub type HeldRef = Rc<Held>;
+
+impl Drop for Held {
+	fn drop(&mut self) {
+		if let Some(obj) = self.0.get_mut().take() {
+			dispose_held(&obj);
+		}
+	}
 }
 
 /// A host resource type's JS side: its shared prototype and its drop callback.
@@ -81,6 +103,9 @@ type HostTypes = Rc<RefCell<HashMap<u32, HostType>>>;
 struct Cx<'a> {
 	types: &'a Types,
 	hosts: &'a HashMap<u32, HostType>,
+	/// The component's state, when converting for `Runtime::call`: component-defined
+	/// resources can then move between it and the host.
+	component: Option<&'a Object>,
 }
 
 /// Pinned `@bytecodealliance/preview2-shim` browser entry point.
@@ -273,9 +298,9 @@ impl Runtime {
 	pub async fn call(&mut self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
 		let c = self.components.get(&id).ok_or(Error::NoSuchComponent(id))?;
 		let no_export = || Error::NoSuchExport(format!("{}: {interface}#{func}", c.name));
-		let (wit, f) = if interface.is_empty() {
+		let (wit, target) = if interface.is_empty() {
 			let wit = c.types.world_export_func(func).ok_or_else(no_export)?;
-			(wit, get(&c.instance, &func.to_lower_camel_case()))
+			(wit, c.instance.clone())
 		} else {
 			let wanted = InterfaceName::parse(interface)?;
 			let (export, iface) = c
@@ -284,21 +309,36 @@ impl Runtime {
 				.find(|(n, _)| wanted.accepts(n))
 				.ok_or_else(|| Error::NoSuchExport(format!("{}: {interface}", c.name)))?;
 			let wit = c.types.resolve.interfaces[iface].functions.get(func).ok_or_else(no_export)?;
-			(wit, get(&c.export_object(&export), &func.to_lower_camel_case()))
+			(wit, c.export_object(&export))
 		};
-		let f: Function = f.dyn_into().map_err(|_| no_export())?;
 		if wit.params.len() != args.len() {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", wit.params.len(), args.len())));
 		}
 		let resolve = &c.types.resolve;
 		let hosts = self.hosts.borrow();
-		let cx = &Cx { types: &c.types, hosts: &hosts };
+		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state) };
 		let js_args = Array::new();
 		for (p, v) in wit.params.iter().zip(args) {
 			js_args.push(&to_js(cx, &p.ty, v)?);
 		}
+		// Resource functions live on the class jco exports: `new C(..)`, `self.method(..)`,
+		// `C.function(..)`.
+		let class = |t: &TypeId| get(&target, &resolve.types[*t].name.as_deref().unwrap_or("").to_upper_camel_case());
+		let (f, this, construct) = match &wit.kind {
+			FunctionKind::Freestanding => (get(&target, &func.to_lower_camel_case()), JsValue::UNDEFINED, false),
+			FunctionKind::Constructor(t) => (class(t), JsValue::UNDEFINED, true),
+			FunctionKind::Static(t) => (get(&class(t), &wit.item_name().to_lower_camel_case()), class(t), false),
+			FunctionKind::Method(t) => {
+				let this = js_args.shift();
+				(get(&get(&class(t), "prototype"), &wit.item_name().to_lower_camel_case()), this, false)
+			}
+			_ => return Err(Error::Unsupported(format!("async function {func}"))),
+		};
+		if !f.is_function() {
+			return Err(no_export());
+		}
 		self.pending.borrow_mut().take();
-		match call_guarded(&c.state, &f, &js_args) {
+		match invoke(&c.state, &f, &this, construct, &js_args) {
 			Ok(ret) => Ok(match &wit.result {
 				None => vec![],
 				Some(ty) => match result_types(resolve, ty) {
@@ -438,7 +478,7 @@ fn sink(out: Output, buf: &Rc<RefCell<Vec<u8>>>, sinks: &mut Vec<SinkClosure>) -
 fn host_closure(types: Rc<Types>, func: WitFunc, f: HostFn, pending: Rc<RefCell<Option<Error>>>, hosts: HostTypes) -> JsClosure {
 	Closure::new(move |args: Array| -> Result<JsValue, JsValue> {
 		let hosts = hosts.borrow();
-		let cx = &Cx { types: &types, hosts: &hosts };
+		let cx = &Cx { types: &types, hosts: &hosts, component: None };
 		let run = || -> Result<JsValue, Error> {
 			let vals = func
 				.params
@@ -579,31 +619,43 @@ fn resource_root(resolve: &Resolve, h: &Handle) -> TypeId {
 	id
 }
 
-fn handle_key<'a>(cx: &'a Cx<'_>, h: &Handle) -> Result<(u32, &'a HostType), Error> {
-	let key = cx
-		.types
-		.handles
-		.get(&resource_root(&cx.types.resolve, h))
-		.copied()
-		.ok_or_else(|| Error::Unsupported("resources defined by components as values".into()))?;
-	let host = cx.hosts.get(&key).ok_or_else(|| Error::Type(format!("unknown resource type {key}")))?;
-	Ok((key, host))
+fn host_type<'a>(cx: &'a Cx<'_>, h: &Handle) -> Option<(u32, &'a HostType)> {
+	let key = *cx.types.handles.get(&resource_root(&cx.types.resolve, h))?;
+	Some((key, cx.hosts.get(&key)?))
 }
 
 fn handle_to_js(cx: &Cx, h: &Handle, r: &Resource) -> Result<JsValue, Error> {
-	let (key, host) = handle_key(cx, h)?;
+	let owned = matches!(h, Handle::Own(_));
+	let Some((key, host)) = host_type(cx, h) else {
+		// A component-defined resource the host holds.
+		let state = cx.component.ok_or_else(|| Error::Unsupported("component-defined resources as host function values".into()))?;
+		let held = r.held.as_ref().ok_or_else(|| Error::Type(format!("expected a component's resource, got {r:?}")))?;
+		let obj = if owned { held.0.borrow_mut().take() } else { held.0.borrow().clone() };
+		let obj = obj.ok_or_else(|| Error::Type(format!("{r:?} was already given away")))?;
+		return Ok(express_for(&obj, state, owned));
+	};
 	if r.ty.0 != key {
 		return Err(Error::Type(format!("expected a handle of resource type {key}, got {r:?}")));
 	}
-	let owned = matches!(h, Handle::Own(_));
 	Ok(host_instance(&host.proto, key, r.rep, owned, &host.drop))
 }
 
 fn handle_from_js(cx: &Cx, h: &Handle, js: &JsValue) -> Result<Val, Error> {
-	let (key, _) = handle_key(cx, h)?;
 	let owned = matches!(h, Handle::Own(_));
+	let Some((key, _)) = host_type(cx, h) else {
+		if cx.component.is_none() {
+			return Err(Error::Unsupported("component-defined resources as host function values".into()));
+		}
+		if !owned {
+			return Err(Error::Type("a component returned a borrowed handle".into()));
+		}
+		let held = held_resource(js);
+		let key = get(&held, "key").as_f64().ok_or_else(|| Error::Type(format!("not a component's resource: {js:?}")))?;
+		let obj = get(&held, "obj");
+		return Ok(Val::Resource(Resource::held(ResourceType(key as u32), Rc::new(Held(RefCell::new(Some(obj)))))));
+	};
 	let rep = host_rep(js, key, owned).as_f64().ok_or_else(|| Error::Type(format!("not a handle of resource type {key}")))?;
-	Ok(Val::Resource(Resource { ty: ResourceType(key), rep: rep as u32, owned }))
+	Ok(Val::Resource(Resource::host(ResourceType(key), rep as u32, owned)))
 }
 
 // ---- Values: crosscomponent::Val <-> jco's JavaScript representation ----

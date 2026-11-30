@@ -1,7 +1,8 @@
+use std::marker::PhantomData;
+
 /// A component-model value, as passed to and returned from component and host functions.
 ///
-/// Resources defined by the host are [`Val::Resource`]. Resources defined by components,
-/// futures and streams can't be values yet.
+/// Futures and streams can't be values yet.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
 	Bool(bool),
@@ -27,11 +28,12 @@ pub enum Val {
 	Result(Result<Option<Box<Val>>, Option<Box<Val>>>),
 	/// The names of the flags that are set.
 	Flags(Vec<String>),
-	/// A handle to a resource defined by the host (see [`crate::Runtime::host_resource`]).
+	/// A handle to a resource (see [`Resource`]).
 	Resource(Resource),
 }
 
-/// A resource type defined by the host with [`crate::Runtime::host_resource`].
+/// A resource type: one defined by the host with [`crate::Runtime::host_resource`], or one
+/// defined by a component (see [`Resource`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ResourceType(pub(crate) u32);
 
@@ -40,46 +42,100 @@ impl ResourceType {
 	/// host function that gives a component a new resource. When the component drops it,
 	/// the type's drop callback is called with `rep`.
 	pub fn own(self, rep: u32) -> Val {
-		Val::Resource(Resource { ty: self, rep, owned: true })
+		Val::Resource(Resource { ty: self, rep, owned: true, held: None, _not_send: PhantomData })
 	}
 
 	/// A borrowed handle to the host's resource `rep`, for passing to a component function
 	/// that takes `borrow<T>`.
 	pub fn borrow(self, rep: u32) -> Val {
-		Val::Resource(Resource { ty: self, rep, owned: false })
+		Val::Resource(Resource { ty: self, rep, owned: false, held: None, _not_send: PhantomData })
 	}
 }
 
-/// A handle to a host-defined resource: the host's own `rep` (an id or index the host
-/// chose), its type, and whether the handle is owned or borrowed.
+/// A handle to a resource.
 ///
-/// An owned handle passed *to* the host (an `own<T>` parameter, or a result of
-/// [`crate::Runtime::call`]) belongs to the host from then on: the drop callback is not
-/// called for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// - **Defined by the host:** `rep` is the host's own id for it. An owned handle passed
+///   *to* the host (an `own<T>` parameter, or a result of [`crate::Runtime::call`])
+///   belongs to the host from then on, so the drop callback is not called for it.
+/// - **Defined by a component**, received from [`crate::Runtime::call`]: the host owns
+///   it, and `rep` is an id the runtime assigned. Pass it back as `own<T>` to give it away
+///   (later uses fail), or [`borrow`](Self::borrow) it to lend it. It works with the owner
+///   and with any component that imports the type. Clones share the one resource, which
+///   is dropped in its owner when the last clone is dropped.
+///
+/// Not `Send` on any target, because in the browser it can hold a JavaScript object.
+#[derive(Clone)]
 pub struct Resource {
 	pub(crate) ty: ResourceType,
 	pub(crate) rep: u32,
 	pub(crate) owned: bool,
+	/// The component-defined resource the host holds.
+	pub(crate) held: Option<crate::backend::HeldRef>,
+	pub(crate) _not_send: PhantomData<*const ()>,
 }
 
 impl Resource {
-	pub fn ty(self) -> ResourceType {
+	pub fn ty(&self) -> ResourceType {
 		self.ty
 	}
 
-	pub fn rep(self) -> u32 {
+	pub fn rep(&self) -> u32 {
 		self.rep
 	}
 
-	pub fn is_owned(self) -> bool {
+	pub fn is_owned(&self) -> bool {
 		self.owned
 	}
 
-	/// A borrowed handle to the same resource.
-	pub fn borrow(self) -> Resource {
-		Resource { owned: false, ..self }
+	/// Whether a component defines this resource (rather than the host).
+	pub fn is_component_defined(&self) -> bool {
+		self.held.is_some()
 	}
+
+	/// A borrowed handle to the same resource.
+	pub fn borrow(&self) -> Resource {
+		Resource { owned: false, ..self.clone() }
+	}
+}
+
+impl Resource {
+	pub(crate) fn host(ty: ResourceType, rep: u32, owned: bool) -> Self {
+		Resource { ty, rep, owned, held: None, _not_send: PhantomData }
+	}
+
+	/// An owned handle to a component-defined resource the host now holds.
+	pub(crate) fn held(ty: ResourceType, held: crate::backend::HeldRef) -> Self {
+		Resource { ty, rep: next_held_rep(), owned: true, held: Some(held), _not_send: PhantomData }
+	}
+}
+
+impl PartialEq for Resource {
+	fn eq(&self, other: &Self) -> bool {
+		(self.ty, self.rep, self.owned) == (other.ty, other.rep, other.owned)
+	}
+}
+
+impl Eq for Resource {}
+
+impl std::hash::Hash for Resource {
+	fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+		(self.ty, self.rep, self.owned).hash(h);
+	}
+}
+
+impl std::fmt::Debug for Resource {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let kind = if self.held.is_some() { "component" } else { "host" };
+		let own = if self.owned { "own" } else { "borrow" };
+		write!(f, "Resource({kind} type {}, rep {}, {own})", self.ty.0, self.rep)
+	}
+}
+
+/// The `rep` the runtime gives the next component-defined resource the host receives.
+pub(crate) fn next_held_rep() -> u32 {
+	use std::sync::atomic::{AtomicU32, Ordering};
+	static NEXT: AtomicU32 = AtomicU32::new(1);
+	NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Val {

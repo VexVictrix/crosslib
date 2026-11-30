@@ -305,29 +305,36 @@ impl<'a> Gen<'a> {
 			}
 			TypeDefKind::Resource if depth == IFACE_DEPTH => {
 				let doc = format!(
-					"A handle to resource `{name}`: the `rep` the host chose for it. Owned when passed by value, borrowed as `&{ident}`."
+					"A handle to resource `{name}`. Owned when passed by value, borrowed as `&{ident}`. For a resource the host defines it is the host's `rep` ([`{ident}::new`]); for one a component defines, the host holds it, and it is dropped in its owner with the last clone."
 				);
 				quote! {
 					#docs
 					#[doc = #doc]
-					#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-					pub struct #ident { pub rep: u32 }
+					#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+					pub struct #ident(pub #tp::Handle);
+					impl #ident {
+						/// A handle to the host's resource `rep`.
+						pub fn new(rep: u32) -> Self {
+							Self(#tp::Handle::Rep(rep))
+						}
+						/// The host's `rep`, or the id the runtime gave a component's resource.
+						pub fn rep(&self) -> u32 {
+							self.0.rep()
+						}
+					}
 					impl #tp::IntoVal for #ident {
 						fn into_val(self, cx: &#tp::Cx) -> #res {
-							Ok(cx.resource(NAME, #name)?.own(self.rep))
+							self.0.to_val(cx, NAME, #name, true)
 						}
 					}
 					impl #tp::IntoVal for &#ident {
 						fn into_val(self, cx: &#tp::Cx) -> #res {
-							Ok(cx.resource(NAME, #name)?.borrow(self.rep))
+							self.0.to_val(cx, NAME, #name, false)
 						}
 					}
 					impl #tp::FromVal for #ident {
 						fn from_val(v: #val) -> ::core::result::Result<Self, ::crosscomponent::Error> {
-							match v {
-								#val::Resource(r) => Ok(Self { rep: r.rep() }),
-								other => Err(#tp::mismatch(#name, &other)),
-							}
+							Ok(Self(#tp::FromVal::from_val(v)?))
 						}
 					}
 				}
@@ -434,6 +441,20 @@ impl<'a> Gen<'a> {
 		self.r.types[id].name.as_deref().unwrap_or("resource")
 	}
 
+	/// `function`, or `entity_new` / `entity_method` / `entity_static` for a resource's
+	/// functions. `None` for async functions, which the runtime doesn't support yet.
+	fn method_name(&self, f: &Function) -> Option<Ident> {
+		let name = match &f.kind {
+			FunctionKind::Freestanding => f.name.to_snake_case(),
+			FunctionKind::Constructor(t) => format!("{}_new", self.resource_name(*t).to_snake_case()),
+			FunctionKind::Method(t) | FunctionKind::Static(t) => {
+				format!("{}_{}", self.resource_name(*t).to_snake_case(), f.item_name().to_snake_case())
+			}
+			_ => return None,
+		};
+		Some(ident(name))
+	}
+
 	// ---- Imported interfaces: a trait for the host to implement ----
 
 	fn host(&self, id: InterfaceId) -> TokenStream {
@@ -452,20 +473,12 @@ impl<'a> Gen<'a> {
 			decls.push(quote!(#[doc = #doc] fn #drop(&self, handle: #handle);));
 			regs.push(quote! {{
 				let h = host.clone();
-				rt.host_resource(NAME, #rname, move |rep| h.#drop(#handle { rep }))?;
+				rt.host_resource(NAME, #rname, move |rep| h.#drop(#handle::new(rep)))?;
 			}});
 		}
 
 		for f in iface.functions.values() {
-			let method = match &f.kind {
-				FunctionKind::Freestanding => f.name.to_snake_case(),
-				FunctionKind::Constructor(t) => format!("{}_new", self.resource_name(*t).to_snake_case()),
-				FunctionKind::Method(t) | FunctionKind::Static(t) => {
-					format!("{}_{}", self.resource_name(*t).to_snake_case(), f.item_name().to_snake_case())
-				}
-				_ => continue, // async functions: not supported by the runtime yet
-			};
-			let method = ident(method);
+			let Some(method) = self.method_name(f) else { continue };
 			let mut params = Vec::new();
 			let mut lets = Vec::new();
 			let mut call = Vec::new();
@@ -525,8 +538,7 @@ impl<'a> Gen<'a> {
 
 	fn exports(&self, funcs: &[&Function], depth: usize, name: TokenStream) -> TokenStream {
 		let tp = quote!(::crosscomponent::typed);
-		let methods = funcs.iter().filter(|f| f.kind == FunctionKind::Freestanding).map(|f| {
-			let method = ident(f.name.to_snake_case());
+		let methods = funcs.iter().filter_map(|f| Some((f, self.method_name(f)?))).map(|(f, method)| {
 			let pid: Vec<Ident> = f.params.iter().map(|p| export_param_ident(&p.name)).collect();
 			let pty = f.params.iter().map(|p| self.ty(&p.ty, depth, Mode::Param));
 			let (ret, tail) = match &f.result {

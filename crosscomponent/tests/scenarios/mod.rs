@@ -42,6 +42,7 @@ macro_rules! fixture_bindings {
 
 fixture_bindings!(provider_world, "provider");
 fixture_bindings!(host_mod_world, "host-mod");
+fixture_bindings!(counter_world, "counter-provider");
 
 fn capture() -> Config {
 	Config { stdout: Output::Capture, stderr: Output::Capture, ..Config::default() }
@@ -344,15 +345,15 @@ pub async fn typed_bindings(f: &Fixtures) -> Result {
 			g.0 += 1;
 			let rep = g.0;
 			g.1.insert(rep, (name, x));
-			game::Entity { rep }
+			game::Entity::new(rep)
 		}
 		fn with<T>(&self, e: &game::Entity, f: impl FnOnce(&mut (String, i32)) -> T) -> std::result::Result<T, String> {
-			self.0.lock().unwrap().1.get_mut(&e.rep).map(f).ok_or_else(|| "no such entity".to_string())
+			self.0.lock().unwrap().1.get_mut(&e.rep()).map(f).ok_or_else(|| "no such entity".to_string())
 		}
 	}
 	impl game::Host for Game {
 		fn entity_drop(&self, handle: game::Entity) {
-			self.0.lock().unwrap().1.remove(&handle.rep);
+			self.0.lock().unwrap().1.remove(&handle.rep());
 		}
 		fn entity_new(&self, name: String) -> std::result::Result<game::Entity, String> {
 			Ok(self.spawn(name, 0))
@@ -390,6 +391,67 @@ pub async fn typed_bindings(f: &Fixtures) -> Result {
 	ensure!(seen == "handed at 0", "inspect {seen:?}");
 	game::Host::entity_drop(&*world, e);
 	ensure!(world.0.lock().unwrap().1.is_empty(), "entities left");
+
+	// A resource a component defines, held by the host through typed handles.
+	use counter_world::test::fixtures::counters;
+	let mut rt = runtime(false);
+	let c = counters::Exports::from(ok!(rt.load("counter-provider", &f["counter_provider"]).await));
+	let k: counters::Counter = ok!(c.counter_new(&mut rt, 5).await);
+	ensure!(ok!(c.counter_increment(&mut rt, &k).await) == 6, "increment");
+	let (list, extra) = ok!(c.split(&mut rt, &k).await);
+	let values = [ok!(c.counter_get(&mut rt, &list[1]).await), ok!(c.counter_get(&mut rt, extra.as_ref().unwrap()).await)];
+	ensure!(values == [12, 18] && ok!(c.live(&mut rt).await) == 4, "split {values:?}");
+	drop((list, extra));
+	ensure!(ok!(c.live(&mut rt).await) == 1, "after dropping the split");
+	ensure!(ok!(c.consume(&mut rt, k).await) == 6 && ok!(c.live(&mut rt).await) == 0, "consume");
+	Ok(())
+}
+
+/// Component-defined resources held by the host as `Val`s: constructors, methods and
+/// statics through `Runtime::call`, resources inside results, drops when the last `Val`
+/// goes, giving a handle away, and handles from a component that doesn't own them.
+pub async fn component_resources_as_vals(f: &Fixtures) -> Result {
+	let mut rt = runtime(false);
+	let p = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	let counters = "test:fixtures/counters";
+	let out = ok!(rt.call(p, counters, "[constructor]counter", &[Val::U32(5)]).await);
+	let [Val::Resource(c)] = out.as_slice() else { return Err(format!("constructor {out:?}")) };
+	let c = c.clone();
+	drop(out);
+	ensure!(c.is_owned() && c.is_component_defined(), "{c:?}");
+	ensure!(live_count(&mut rt, p).await? == 1, "one counter");
+
+	let out = ok!(rt.call(p, counters, "[method]counter.increment", &[Val::Resource(c.borrow())]).await);
+	ensure!(out == [Val::U32(6)], "increment {out:?}");
+	let merged = ok!(rt.call(p, counters, "[static]counter.merge", &[Val::Resource(c.borrow()), Val::Resource(c.borrow())]).await);
+	let [Val::Resource(m)] = merged.as_slice() else { return Err(format!("merge {merged:?}")) };
+	let out = ok!(rt.call(p, counters, "[method]counter.get", &[Val::Resource(m.borrow())]).await);
+	ensure!(out == [Val::U32(12)], "merged {out:?}");
+
+	// Resources inside results; dropping the values drops them in their owner.
+	let split = ok!(rt.call(p, counters, "split", &[Val::Resource(c.borrow())]).await);
+	ensure!(live_count(&mut rt, p).await? == 5, "after split");
+	drop((split, merged));
+	ensure!(live_count(&mut rt, p).await? == 1, "after dropping the results");
+
+	// Giving it away: the owner takes it, and the host's handle is spent.
+	let out = ok!(rt.call(p, counters, "consume", &[Val::Resource(c.clone())]).await);
+	ensure!(out == [Val::U32(6)] && live_count(&mut rt, p).await? == 0, "consume {out:?}");
+	let err = rt.call(p, counters, "[method]counter.get", &[Val::Resource(c.borrow())]).await.err();
+	ensure!(matches!(err, Some(Error::Type(_))), "use after giving away: {err:?}");
+
+	// From a component that doesn't own it, used with the owner directly, then given to it.
+	let relay = ok!(rt.load("counter-relay", &f["counter_relay"]).await);
+	let r = "test:fixtures/relay";
+	let out = ok!(rt.call(relay, r, "make", &[Val::U32(5)]).await);
+	let [Val::Resource(d)] = out.as_slice() else { return Err(format!("make {out:?}")) };
+	let d = d.clone();
+	drop(out);
+	ensure!(ok!(rt.call(relay, r, "bump", &[Val::Resource(d.borrow())]).await) == [Val::U32(6)], "bump");
+	let out = ok!(rt.call(p, counters, "[method]counter.get", &[Val::Resource(d.borrow())]).await);
+	ensure!(out == [Val::U32(6)], "get from the owner {out:?}");
+	let out = ok!(rt.call(relay, r, "total", &[Val::List(vec![Val::Resource(d)])]).await);
+	ensure!(out == [Val::U32(6)] && live_count(&mut rt, p).await? == 0, "total {out:?}");
 	Ok(())
 }
 
@@ -415,5 +477,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("resources_through_a_relay", resources_through_a_relay(f).await),
 		("host_resources", host_resources(f).await),
 		("typed_bindings", typed_bindings(f).await),
+		("component_resources_as_vals", component_resources_as_vals(f).await),
 	]
 }

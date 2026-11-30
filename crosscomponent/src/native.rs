@@ -467,10 +467,15 @@ impl Runtime {
 		if ty.params().len() != args.len() {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", ty.params().len(), args.len())));
 		}
-		let args = args.iter().map(|v| to_wasmtime(v, &mut slot.store, &self.keys)).collect::<Result<Vec<_>, _>>()?;
+		let mut conv = Conv { keys: &self.keys, component: Some((id, &c.slot, &c.name)), temps: Vec::new() };
+		let args = args.iter().map(|v| conv.lower(v, &mut slot.store)).collect::<Result<Vec<_>, _>>();
 		let mut results = vec![WVal::Bool(false); ty.results().len()];
-		slot.call(f, &args, &mut results)?;
-		results.into_iter().map(|v| from_wasmtime(v, &mut slot.store, &self.keys)).collect()
+		let called = args.and_then(|args| slot.call(f, &args, &mut results));
+		for rep in std::mem::take(&mut conv.temps) {
+			slot.store.data_mut().proxies.remove(&rep);
+		}
+		called?;
+		results.into_iter().map(|v| conv.lift(v, &mut slot.store)).collect()
 	}
 
 	/// Unloads `id`, first dropping (in their owners) the resources it still holds.
@@ -595,13 +600,14 @@ fn call_host(
 	results: &mut [WVal],
 ) -> wasmtime::Result<()> {
 	let mut run = || -> Result<(), Error> {
-		let args = args.iter().map(|v| from_wasmtime(v.clone(), &mut *store, keys)).collect::<Result<Vec<_>, _>>()?;
+		let mut conv = Conv { keys, component: None, temps: Vec::new() };
+		let args = args.iter().map(|v| conv.lift(v.clone(), &mut *store)).collect::<Result<Vec<_>, _>>()?;
 		let out = f(&args).map_err(Error::Host)?;
 		if out.len() != results.len() {
 			return Err(Error::Type(format!("host function returned {} values, expected {}", out.len(), results.len())));
 		}
 		for (r, v) in results.iter_mut().zip(&out) {
-			*r = to_wasmtime(v, &mut *store, keys)?;
+			*r = conv.lower(v, &mut *store)?;
 		}
 		Ok(())
 	};
@@ -625,98 +631,168 @@ fn guest_error(name: &str, e: wasmtime::Error) -> Error {
 	}
 }
 
-fn to_wasmtime(v: &Val, store: &mut impl AsContextMut<Data = Host>, keys: &Keys) -> Result<WVal, Error> {
-	let opt = |o: &Option<Box<Val>>, store: &mut _| -> Result<_, Error> {
-		o.as_ref().map(|v| to_wasmtime(v, store, keys).map(Box::new)).transpose()
-	};
-	let list = |xs: &[Val], store: &mut _| xs.iter().map(|x| to_wasmtime(x, store, keys)).collect::<Result<Vec<_>, _>>();
-	Ok(match v {
-		Val::Bool(x) => WVal::Bool(*x),
-		Val::S8(x) => WVal::S8(*x),
-		Val::U8(x) => WVal::U8(*x),
-		Val::S16(x) => WVal::S16(*x),
-		Val::U16(x) => WVal::U16(*x),
-		Val::S32(x) => WVal::S32(*x),
-		Val::U32(x) => WVal::U32(*x),
-		Val::S64(x) => WVal::S64(*x),
-		Val::U64(x) => WVal::U64(*x),
-		Val::F32(x) => WVal::Float32(*x),
-		Val::F64(x) => WVal::Float64(*x),
-		Val::Char(x) => WVal::Char(*x),
-		Val::String(x) => WVal::String(x.clone()),
-		Val::List(xs) => WVal::List(list(xs, store)?),
-		Val::Record(fs) => WVal::Record(
-			fs.iter().map(|(n, v)| Ok((n.clone(), to_wasmtime(v, store, keys)?))).collect::<Result<_, Error>>()?,
-		),
-		Val::Tuple(xs) => WVal::Tuple(list(xs, store)?),
-		Val::Variant(n, p) => WVal::Variant(n.clone(), opt(p, store)?),
-		Val::Enum(n) => WVal::Enum(n.clone()),
-		Val::Option(o) => WVal::Option(opt(o, store)?),
-		Val::Result(Ok(o)) => WVal::Result(Ok(opt(o, store)?)),
-		Val::Result(Err(o)) => WVal::Result(Err(opt(o, store)?)),
-		Val::Flags(fs) => WVal::Flags(fs.clone()),
-		Val::Resource(r) => {
-			let key = r.ty.0;
-			keys.host_drop(key).ok_or_else(|| Error::Type(format!("unknown resource type {key}")))?;
+/// Converts values between `Val` and one component's store.
+struct Conv<'a> {
+	keys: &'a Keys,
+	/// The component, when converting for `Runtime::call`: component-defined resources can
+	/// then move between it and the host. (Host functions can't take them yet.)
+	component: Option<(ComponentId, &'a SharedSlot, &'a str)>,
+	/// Temporary proxies lent as `borrow`s, removed after the call.
+	temps: Vec<u32>,
+}
+
+impl Conv<'_> {
+	fn lower(&mut self, v: &Val, store: &mut impl AsContextMut<Data = Host>) -> Result<WVal, Error> {
+		let mut list = |xs: &[Val], store: &mut _| xs.iter().map(|x| self.lower(x, store)).collect::<Result<Vec<_>, _>>();
+		Ok(match v {
+			Val::Bool(x) => WVal::Bool(*x),
+			Val::S8(x) => WVal::S8(*x),
+			Val::U8(x) => WVal::U8(*x),
+			Val::S16(x) => WVal::S16(*x),
+			Val::U16(x) => WVal::U16(*x),
+			Val::S32(x) => WVal::S32(*x),
+			Val::U32(x) => WVal::U32(*x),
+			Val::S64(x) => WVal::S64(*x),
+			Val::U64(x) => WVal::U64(*x),
+			Val::F32(x) => WVal::Float32(*x),
+			Val::F64(x) => WVal::Float64(*x),
+			Val::Char(x) => WVal::Char(*x),
+			Val::String(x) => WVal::String(x.clone()),
+			Val::List(xs) => WVal::List(list(xs, store)?),
+			Val::Tuple(xs) => WVal::Tuple(list(xs, store)?),
+			Val::Record(fs) => WVal::Record(
+				fs.iter().map(|(n, v)| Ok((n.clone(), self.lower(v, store)?))).collect::<Result<_, Error>>()?,
+			),
+			Val::Variant(n, p) => WVal::Variant(n.clone(), self.opt_lower(p, store)?),
+			Val::Enum(n) => WVal::Enum(n.clone()),
+			Val::Option(o) => WVal::Option(self.opt_lower(o, store)?),
+			Val::Result(Ok(o)) => WVal::Result(Ok(self.opt_lower(o, store)?)),
+			Val::Result(Err(o)) => WVal::Result(Err(self.opt_lower(o, store)?)),
+			Val::Flags(fs) => WVal::Flags(fs.clone()),
+			Val::Resource(r) => WVal::Resource(self.resource_lower(r, store)?),
+		})
+	}
+
+	fn opt_lower(&mut self, o: &Option<Box<Val>>, store: &mut impl AsContextMut<Data = Host>) -> Result<Option<Box<WVal>>, Error> {
+		o.as_ref().map(|v| self.lower(v, store).map(Box::new)).transpose()
+	}
+
+	fn resource_lower(&mut self, r: &Resource, store: &mut impl AsContextMut<Data = Host>) -> Result<ResourceAny, Error> {
+		let key = r.ty.0;
+		let Some(held) = &r.held else {
+			self.keys.host_drop(key).ok_or_else(|| Error::Type(format!("unknown resource type {key}")))?;
 			let d = if r.owned {
 				store.as_context_mut().data_mut().hold(key, r.rep);
 				ResourceDynamic::new_own(r.rep, key)
 			} else {
 				ResourceDynamic::new_borrow(r.rep, key)
 			};
-			WVal::Resource(d.try_into_resource_any(store).map_err(|e| Error::Type(e.to_string()))?)
+			return d.try_into_resource_any(store).map_err(|e| Error::Type(e.to_string()));
+		};
+		let (id, ..) = self.component.ok_or_else(|| {
+			Error::Unsupported("component-defined resources as host function values".into())
+		})?;
+		let mut slot = held.0.lock().unwrap();
+		let handle = if r.owned { slot.take() } else { slot.clone() };
+		let handle = handle.ok_or_else(|| Error::Type(format!("{r:?} was already given away")))?;
+		drop(slot);
+		if handle.owner == id {
+			return Ok(handle.resource);
 		}
-	})
-}
+		let rep = store.as_context_mut().data_mut().insert_proxy(handle);
+		let d = if r.owned {
+			ResourceDynamic::new_own(rep, key)
+		} else {
+			self.temps.push(rep);
+			ResourceDynamic::new_borrow(rep, key)
+		};
+		d.try_into_resource_any(store).map_err(|e| Error::Type(e.to_string()))
+	}
 
-fn from_wasmtime(v: WVal, store: &mut impl AsContextMut<Data = Host>, keys: &Keys) -> Result<Val, Error> {
-	let opt = |o: Option<Box<WVal>>, store: &mut _| -> Result<_, Error> {
-		o.map(|v| from_wasmtime(*v, store, keys).map(Box::new)).transpose()
-	};
-	let list = |xs: Vec<WVal>, store: &mut _| xs.into_iter().map(|x| from_wasmtime(x, store, keys)).collect::<Result<Vec<_>, _>>();
-	Ok(match v {
-		WVal::Bool(x) => Val::Bool(x),
-		WVal::S8(x) => Val::S8(x),
-		WVal::U8(x) => Val::U8(x),
-		WVal::S16(x) => Val::S16(x),
-		WVal::U16(x) => Val::U16(x),
-		WVal::S32(x) => Val::S32(x),
-		WVal::U32(x) => Val::U32(x),
-		WVal::S64(x) => Val::S64(x),
-		WVal::U64(x) => Val::U64(x),
-		WVal::Float32(x) => Val::F32(x),
-		WVal::Float64(x) => Val::F64(x),
-		WVal::Char(x) => Val::Char(x),
-		WVal::String(x) => Val::String(x),
-		WVal::List(xs) | WVal::FixedLengthList(xs) => Val::List(list(xs, store)?),
-		WVal::Map(kv) => Val::List(
-			kv.into_iter()
-				.map(|(k, v)| Ok(Val::Tuple(vec![from_wasmtime(k, store, keys)?, from_wasmtime(v, store, keys)?])))
-				.collect::<Result<_, Error>>()?,
-		),
-		WVal::Record(fs) => Val::Record(
-			fs.into_iter().map(|(n, v)| Ok((n, from_wasmtime(v, store, keys)?))).collect::<Result<_, Error>>()?,
-		),
-		WVal::Tuple(xs) => Val::Tuple(list(xs, store)?),
-		WVal::Variant(n, p) => Val::Variant(n, opt(p, store)?),
-		WVal::Enum(n) => Val::Enum(n),
-		WVal::Option(o) => Val::Option(opt(o, store)?),
-		WVal::Result(Ok(o)) => Val::Result(Ok(opt(o, store)?)),
-		WVal::Result(Err(o)) => Val::Result(Err(opt(o, store)?)),
-		WVal::Flags(fs) => Val::Flags(fs),
-		WVal::Resource(r) => {
-			let key = keys
-				.host_key(r.ty())
-				.ok_or_else(|| Error::Unsupported("resources defined by components as values".into()))?;
+	fn lift(&mut self, v: WVal, store: &mut impl AsContextMut<Data = Host>) -> Result<Val, Error> {
+		let mut list = |xs: Vec<WVal>, store: &mut _| xs.into_iter().map(|x| self.lift(x, store)).collect::<Result<Vec<_>, _>>();
+		Ok(match v {
+			WVal::Bool(x) => Val::Bool(x),
+			WVal::S8(x) => Val::S8(x),
+			WVal::U8(x) => Val::U8(x),
+			WVal::S16(x) => Val::S16(x),
+			WVal::U16(x) => Val::U16(x),
+			WVal::S32(x) => Val::S32(x),
+			WVal::U32(x) => Val::U32(x),
+			WVal::S64(x) => Val::S64(x),
+			WVal::U64(x) => Val::U64(x),
+			WVal::Float32(x) => Val::F32(x),
+			WVal::Float64(x) => Val::F64(x),
+			WVal::Char(x) => Val::Char(x),
+			WVal::String(x) => Val::String(x),
+			WVal::List(xs) | WVal::FixedLengthList(xs) => Val::List(list(xs, store)?),
+			WVal::Tuple(xs) => Val::Tuple(list(xs, store)?),
+			WVal::Map(kv) => Val::List(
+				kv.into_iter()
+					.map(|(k, v)| Ok(Val::Tuple(vec![self.lift(k, store)?, self.lift(v, store)?])))
+					.collect::<Result<_, Error>>()?,
+			),
+			WVal::Record(fs) => Val::Record(
+				fs.into_iter().map(|(n, v)| Ok((n, self.lift(v, store)?))).collect::<Result<_, Error>>()?,
+			),
+			WVal::Variant(n, p) => Val::Variant(n, self.opt_lift(p, store)?),
+			WVal::Enum(n) => Val::Enum(n),
+			WVal::Option(o) => Val::Option(self.opt_lift(o, store)?),
+			WVal::Result(Ok(o)) => Val::Result(Ok(self.opt_lift(o, store)?)),
+			WVal::Result(Err(o)) => Val::Result(Err(self.opt_lift(o, store)?)),
+			WVal::Flags(fs) => Val::Flags(fs),
+			WVal::Resource(r) => Val::Resource(self.resource_lift(r, store)?),
+			WVal::Future(_) | WVal::Stream(_) | WVal::ErrorContext(_) => {
+				return Err(Error::Unsupported("futures and streams as values".into()));
+			}
+		})
+	}
+
+	fn opt_lift(&mut self, o: Option<Box<WVal>>, store: &mut impl AsContextMut<Data = Host>) -> Result<Option<Box<Val>>, Error> {
+		o.map(|v| self.lift(*v, store).map(Box::new)).transpose()
+	}
+
+	fn resource_lift(&mut self, r: ResourceAny, store: &mut impl AsContextMut<Data = Host>) -> Result<Resource, Error> {
+		let ty = r.ty();
+		if let Some(key) = self.keys.host_key(ty) {
 			let d = ResourceDynamic::try_from_resource_any(r, &mut *store).map_err(|e| Error::Type(e.to_string()))?;
 			if d.owned() {
 				// The handle leaves the component: the host owns it now.
 				store.as_context_mut().data_mut().release(key, d.rep());
 			}
-			Val::Resource(Resource { ty: crate::ResourceType(key), rep: d.rep(), owned: d.owned() })
+			return Ok(Resource::host(crate::ResourceType(key), d.rep(), d.owned()));
 		}
-		WVal::Future(_) | WVal::Stream(_) | WVal::ErrorContext(_) => {
-			return Err(Error::Unsupported("futures and streams as values".into()));
+		let (id, slot, name) = self.component.ok_or_else(|| {
+			Error::Unsupported("component-defined resources as host function values".into())
+		})?;
+		let handle = if let Some(key) = self.keys.proxy_key(ty) {
+			// A resource of another component, which this one held through a proxy.
+			let d = ResourceDynamic::try_from_resource_any(r, &mut *store).map_err(|e| Error::Trap(e.to_string()))?;
+			if !d.owned() {
+				return Err(Error::Type("a component returned a borrowed handle".into()));
+			}
+			let h = store.as_context_mut().data_mut().proxies.remove(&d.rep());
+			h.filter(|h| h.key == key).ok_or_else(|| Error::Trap(format!("unknown resource handle {}", d.rep())))?
+		} else {
+			// One of the component's own resources.
+			Handle { owner: id, slot: slot.clone(), name: name.to_string(), resource: r, key: self.keys.key_for(ty) }
+		};
+		let key = handle.key;
+		Ok(Resource::held(crate::ResourceType(key), Arc::new(Held(Mutex::new(Some(handle))))))
+	}
+}
+
+/// A component-defined resource held by the host. Dropped in its owner with the last clone
+/// of its `Resource`; `None` once given away.
+pub struct Held(Mutex<Option<Handle>>);
+
+pub type HeldRef = Arc<Held>;
+
+impl Drop for Held {
+	fn drop(&mut self) {
+		if let Some(h) = self.0.get_mut().unwrap_or_else(|p| p.into_inner()).take() {
+			// The owner may trap in its destructor, or be busy; then it leaks.
+			let _ = drop_handle(h);
 		}
-	})
+	}
 }
