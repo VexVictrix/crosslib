@@ -228,6 +228,14 @@ pub struct Config {
 	/// (`wasi:cli/*`, `wasi:io/*`, `wasi:clocks/*`, ...). [`Config::allow_imports`] has the
 	/// usual set.
 	pub allow_imports: Option<Vec<String>>,
+	/// Browsers: whether a guest's WASI sleeps really wait (default `false`: they return at
+	/// once, since a synchronous guest can't wait in a page). With `true` the guest suspends
+	/// (JSPI) for the sleep while the page goes on, and a sleep that would end past
+	/// [`timeout`](Self::timeout)'s deadline ends the call at once with [`Error::Timeout`],
+	/// as natively. Like importing an async host function, it makes the component and those
+	/// importing from it async (slower calls; see DESIGN.md). Natively sleeps always wait,
+	/// so it does nothing there.
+	pub blocking_sleeps: bool,
 }
 
 impl Default for Config {
@@ -241,6 +249,7 @@ impl Default for Config {
 			max_memory: Some(64 << 20),
 			timeout: None,
 			allow_imports: None,
+			blocking_sleeps: false,
 		}
 	}
 }

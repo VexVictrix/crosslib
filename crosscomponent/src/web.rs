@@ -40,6 +40,8 @@ extern "C" {
 		stdout_sink: &JsValue,
 		stderr_mode: &str,
 		stderr_sink: &JsValue,
+		state: &Object,
+		blocking: bool,
 	) -> Object;
 	fn variadic(f: &JsValue) -> Function;
 	#[wasm_bindgen(js_name = newState)]
@@ -389,11 +391,11 @@ impl Runtime {
 		let types = Rc::new(Types { resolve, world, handles });
 		// Known before instantiating, so host functions can tell who calls them.
 		let id = fixed_id.unwrap_or(ComponentId(self.next_id));
-		let async_imports = self.async_imports(&types, host);
+		let async_imports = self.async_imports(&types, host, config.blocking_sleeps);
 		if !async_imports.is_empty() {
 			if pre.is_some() {
 				return Err(Error::Unsupported(format!(
-					"{name}: a pre-transpiled component can't import async functions ({})",
+					"{name}: a pre-transpiled component can't import async functions or use blocking_sleeps ({})",
 					async_imports[0]
 				)));
 			}
@@ -432,7 +434,17 @@ impl Runtime {
 						.iter()
 						.map(|(k, v)| Array::of2(&k.into(), &v.into()))
 						.collect::<Array>();
-					wasi = Some(wasi_imports(&shim().await?, args, env, out_mode, &out_sink, err_mode, &err_sink));
+					wasi = Some(wasi_imports(
+						&shim().await?,
+						args,
+						env,
+						out_mode,
+						&out_sink,
+						err_mode,
+						&err_sink,
+						&state,
+						config.blocking_sleeps,
+					));
 				}
 				get(wasi.as_ref().unwrap(), key)
 			} else {
@@ -537,9 +549,18 @@ impl Runtime {
 	/// The functions a component imports that return promises, named as jco takes them
 	/// (`iface#func`, with and without the version; a bare name at the top level): async
 	/// host functions, and everything imported from an async component.
-	fn async_imports(&self, types: &Types, host: &HostDefs) -> Vec<String> {
+	fn async_imports(&self, types: &Types, host: &HostDefs, blocking_sleeps: bool) -> Vec<String> {
 		let resolve = &types.resolve;
 		let mut out = Vec::new();
+		// `blocking_sleeps`: WASI's waits suspend the guest.
+		if blocking_sleeps {
+			for (wanted, _) in types.import_interfaces().filter(|(n, _)| n.base == "wasi:io/poll") {
+				for f in ["[method]pollable.block", "poll"] {
+					out.push(format!("{wanted}#{f}"));
+					out.push(format!("{}#{f}", wanted.base));
+				}
+			}
+		}
 		let host_async = |def: &HostInterface, f: &str| {
 			def.js_func(f).map(|j| j.is_async).or_else(|| def.func(f).map(|h| h.is_async())).unwrap_or(false)
 		};

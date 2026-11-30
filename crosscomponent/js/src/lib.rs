@@ -260,7 +260,7 @@ fn to_js(e: Error) -> JsValue {
 	err.into()
 }
 
-/// A `Config` from `{ args, env, stdout, stderr, fuel, maxMemory, timeout, allowImports }`
+/// A `Config` from `{ args, env, stdout, stderr, fuel, maxMemory, timeout, allowImports, blockingSleeps }`
 /// (all optional; `timeout` in milliseconds).
 fn to_config(v: &JsValue) -> Result<Config, JsValue> {
 	let mut c = Config::default();
@@ -321,6 +321,9 @@ fn to_config(v: &JsValue) -> Result<Config, JsValue> {
 	}
 	if let Some(x) = field("allowImports") {
 		c.allow_imports = if x.is_null() { None } else { Some(strings(x, "allowImports")?) };
+	}
+	if let Some(x) = field("blockingSleeps") {
+		c.blocking_sleeps = x.as_bool().ok_or_else(|| type_error("blockingSleeps must be a boolean"))?;
 	}
 	Ok(c)
 }

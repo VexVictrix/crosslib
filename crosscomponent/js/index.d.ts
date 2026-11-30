@@ -24,6 +24,13 @@ export interface Config {
 	timeout?: number | null;
 	/** Patterns of what it may import (`"wasi:cli/*"`, `"game:api/world"`, a top-level function, `"*"`). `null`: anything (default). */
 	allowImports?: string[] | null;
+	/**
+	 * Whether WASI sleeps really wait, the component suspended (JSPI) while the page goes on.
+	 * Default `false`: they return at once. A sleep that would end past `timeout`'s deadline
+	 * fails the call at once with `"Timeout"`. Makes the component, and those importing from
+	 * it, async: slower calls.
+	 */
+	blockingSleeps?: boolean;
 }
 
 /** Thrown by the SDK. `kind` names the failure; some kinds carry more fields. */

@@ -89,6 +89,21 @@ const tests = {
 		await rejects(slow.call(q, MATH, "add", [1, 2]), "Trap", "after the timeout");
 	},
 
+	async "blocking sleeps"() {
+		const rt = await Runtime.create({ blockingSleeps: true, args: ["sleeper", "40"] });
+		const s = await rt.load("sleeper", await wasm("sleeper"));
+		let ticked = false;
+		setTimeout(() => (ticked = true), 5);
+		const t0 = performance.now();
+		eq(await rt.call(s, "test:fixtures/app", "run"), "woke", "run");
+		if (performance.now() - t0 < 35) throw new Error("the sleep didn't wait");
+		eq(ticked, true, "the page ran during the sleep");
+
+		const quick = await Runtime.create({ blockingSleeps: true, timeout: 100 });
+		const q = await quick.load("sleeper", await wasm("sleeper"));
+		await rejects(quick.call(q, "test:fixtures/app", "run"), "Timeout", "a 30 s sleep");
+	},
+
 	async "linking, batches and reload"() {
 		const rt = await Runtime.create();
 		rt.hostFunc("test:fixtures/log", "log", () => {});

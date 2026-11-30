@@ -48,7 +48,9 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
   - `args`, `env`;
   - `stdout` / `stderr`: `"discard"`, `"inherit"` or `"capture"`;
   - `fuel`, `maxMemory`, and `timeout` (milliseconds, per call);
-  - `allowImports`: patterns such as `"wasi:cli/*"` or `"game:api/world"`.
+  - `allowImports`: patterns such as `"wasi:cli/*"` or `"game:api/world"`;
+  - `blockingSleeps`: WASI sleeps really wait, the component suspended (JSPI) while your
+    page goes on. Off by default (sleeps return at once); it makes calls slower.
 - **Host functions:** `rt.hostFunc(iface, name, fn, options)`.
   - `{ withCaller: true }` passes the calling component's id first.
   - `{ async: true }`: `fn` may return a promise, and the component waits for it,

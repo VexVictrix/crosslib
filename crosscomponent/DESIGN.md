@@ -41,7 +41,7 @@ set_wasi_shim_url(url)                                    // browser: where WASI
 set_jco_runtime_url(Some(url))                            // browser: share jco's runtime (opt-in)
 bindgen!({ path: "wit", world: "w" })                     // typed bindings (below)
 Val                                                       // dynamic component-model values
-Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports }  // default: nothing granted
+Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports, blocking_sleeps }  // default: nothing granted
 ```
 
 ## Linking rules (same on every backend)
@@ -458,11 +458,25 @@ its canonical-ABI implementation and semantics instead of writing our own.
     call's deadline; the module then hits `unreachable`. The import comes after the
     module's other imported functions, so its own functions move up by one. `Reencode`'s
     `function_index` hook renumbers every call, export, element and start.
-  - **Sleeps:** a guest can't block in a browser. Its `pollable.block()` returns at once,
-    so a sleep ends early instead of holding the page. `web.js` replaces the shim's
-    `block` with a check that creates no promise: in synchronous bindings nothing can
-    await it, and the shim's own promise rejected unhandled once the guest dropped the
-    pollable.
+  - **Sleeps:** a synchronous guest can't block in a browser. By default its
+    `pollable.block()` returns at once, so a sleep ends early instead of holding the page.
+    `web.js` replaces the shim's `block` with a check that creates no promise: in
+    synchronous bindings nothing can await it, and the shim's own promise rejected
+    unhandled once the guest dropped the pollable.
+  - **`Config::blocking_sleeps`:** sleeps really wait, with the guest suspended (JSPI).
+    - **Async imports:** the component's `wasi:io/poll` `[method]pollable.block` and `poll`
+      join its async imports, so it's an async component, with the cost described under
+      async host functions.
+    - **Tagging:** jco calls `block` on the shim's shared `Pollable` prototype, so it can't
+      differ per component. Instead the component gets its own monotonic clock
+      (`blockingClock`), whose `subscribe-duration` / `subscribe-instant` tag the pollable
+      with the component's state. The patched `block` waits with the shim's own promise
+      for tagged pollables, raced against the deadline (`raceDeadline`), and keeps the
+      no-op for the rest. `poll` is the shim's, which calls `block`.
+    - **Deadlines:** as natively, a sleep that would end past the call's deadline fails
+      the call at once with `Error::Timeout`, and poisons the component.
+    - **Limits:** only clock pollables are tagged, so waits on streams still return at
+      once. Pre-transpiled components can't use it.
 
   A custom `instantiateCore` collects each module's fuel global and tick counter, and
   supplies its `check`. `callGuarded` refills
@@ -620,10 +634,11 @@ needs it fails with `Error::Unsupported`. Components that don't need it are unaf
    consumers can forward an interface generically. A helper does the common case:
    `rt.forwardInterface(iface, sig, (func, args) => ..)` registers an async host function for
    each function.
-4. **Real sleeps.** `Config::blocking_sleeps` makes `wasi:io/poll`'s `block` / `poll`
-   suspending imports that wait on a timer, capped at the call's deadline. It's off by
-   default, keeping today's early return. Consumers can't do this themselves, because
-   `wasi:*` is always the runtime's own.
+4. **Real sleeps** (done). `Config::blocking_sleeps` (JS `blockingSleeps`) makes
+   `wasi:io/poll`'s `block` / `poll` suspending imports, so clock sleeps wait while the page
+   goes on. A sleep past the deadline fails at once, as natively. It's off by default,
+   keeping the early return. Natively it does nothing, because sleeps always wait there.
+   Details under Web, Limits.
 5. **The caller's identity** (done). `host_func_with_caller` gives the host function the
    calling `ComponentId` before its arguments, for routing, call chains and permissions.
    The JS SDK's `hostFunc(iface, name, fn, { withCaller: true })` passes the id as a
@@ -662,7 +677,7 @@ the *provider* owns, and component resources as host function parameters and res
 
 ### Plan
 
-1. Async host functions, `blocking_sleeps`, caller identity (1, 4, 5; 1 and 5 are done): the JSPI transpile
+1. ✅ Async host functions, `blocking_sleeps`, caller identity (1, 4, 5): the JSPI transpile
    mode and timeouts while suspended.
 2. Nested calls during suspension (2).
 3. Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe
@@ -710,7 +725,7 @@ runs clippy and rustdoc with warnings denied, the native tests, and the browser 
    Component resources also work as host function parameters and results.
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
 5. ✅ Browser limits (metering and memory rewriting). ✅ Async host functions (JSPI) and
-   host functions told their caller. Next: `blocking_sleeps` and nested calls during
+   host functions told their caller, and `blocking_sleeps`. Next: nested calls during
    suspension, so wall-clock timeouts can be enforced by running
    runtimes in workers (see Worker isolation).
 6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: the SDK in workers,

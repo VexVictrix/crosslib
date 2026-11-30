@@ -738,6 +738,32 @@ pub async fn timeout(f: &Fixtures) -> Result {
 	#[cfg(not(target_family = "wasm"))]
 	ensure!(started.elapsed() < Duration::from_secs(5), "sleeper held the host for {:?}", started.elapsed());
 
+	// With `blocking_sleeps`, browsers wait too: a sleep past the deadline ends the call at
+	// once, as natively, and a shorter one really waits.
+	let blocking = Config { blocking_sleeps: true, ..quick.clone() };
+	let id = match rt.load_with("sleeper", &f["sleeper"], blocking.clone()).await {
+		// Pre-transpiled components (the lean browser build) can't use blocking sleeps.
+		Err(Error::Unsupported(m)) if m.contains("pre-transpiled") => None,
+		r => Some(ok!(r)),
+	};
+	if let Some(id) = id {
+		let started = now_ms();
+		let r = rt.call(id, "test:fixtures/app", "run", &[]).await;
+		ensure!(matches!(r, Err(Error::Timeout)), "blocking sleeper: {r:?}");
+		let held = now_ms() - started;
+		ensure!(held.total_cmp(&1000.0).is_lt(), "the sleep held the call for {held} ms");
+		let r = rt.call(id, "test:fixtures/app", "run", &[]).await;
+		ensure!(matches!(r, Err(Error::Trap(_))), "after the timeout: {r:?}");
+
+		let short = Config { args: vec!["sleeper".into(), "60".into()], ..blocking };
+		let id = ok!(rt.load_with("sleeper", &f["sleeper"], short).await);
+		let started = now_ms();
+		let out = ok!(rt.call(id, "test:fixtures/app", "run", &[]).await);
+		let took = now_ms() - started;
+		ensure!(out == [Val::from("woke")], "short sleep: {out:?}");
+		ensure!(took.total_cmp(&55.0).is_ge(), "a 60 ms sleep took {took} ms");
+	}
+
 	// Each call gets the whole timeout, also calls from one component into another.
 	let mut rt = runtime(true);
 	let config = Config { timeout: Some(Duration::from_secs(2)), ..capture() };
@@ -815,6 +841,18 @@ pub async fn async_host_functions(f: &Fixtures) -> Result {
 	// The timeout trapped the component, as on every backend: it can only be unloaded.
 	ensure!(matches!(after, Err(Error::Trap(_))), "after timeout: {after:?}");
 	Ok(())
+}
+
+/// Milliseconds on a clock that works on every target.
+fn now_ms() -> f64 {
+	#[cfg(target_family = "wasm")]
+	return js_sys::Date::now();
+	#[cfg(not(target_family = "wasm"))]
+	{
+		use std::sync::OnceLock;
+		static START: OnceLock<std::time::Instant> = OnceLock::new();
+		START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+	}
 }
 
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {

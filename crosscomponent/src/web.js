@@ -115,7 +115,7 @@ function stream(mode, sink, log) {
  * directories, and outgoing HTTP denied. The keys are the unversioned interface names
  * that jco's generated code looks up.
  */
-export function wasiImports(shim, args, env, stdoutMode, stdoutSink, stderrMode, stderrSink) {
+export function wasiImports(shim, args, env, stdoutMode, stdoutSink, stderrMode, stderrSink, state, blocking) {
 	quietBlock(shim);
 	const cli = shim.cli.createCli({
 		arguments: args,
@@ -158,7 +158,7 @@ export function wasiImports(shim, args, env, stdoutMode, stdoutSink, stderrMode,
 		"wasi:random/random": shim.random.random,
 		"wasi:random/insecure": shim.random.insecure,
 		"wasi:random/insecure-seed": shim.random.insecureSeed,
-		"wasi:clocks/monotonic-clock": shim.clocks.monotonicClock,
+		"wasi:clocks/monotonic-clock": blocking ? blockingClock(shim.clocks.monotonicClock, state) : shim.clocks.monotonicClock,
 		"wasi:clocks/wall-clock": shim.clocks.wallClock,
 		"wasi:http/types": http?.types,
 		"wasi:http/incoming-handler": http?.incomingHandler,
@@ -171,6 +171,37 @@ export function wasiImports(shim, args, env, stdoutMode, stdoutSink, stderrMode,
 	return obj;
 }
 
+/** On a pollable: the state of the component whose sleeps really wait (`blocking_sleeps`). */
+const BLOCKING = Symbol("crosscomponent.blocking");
+
+/**
+ * `blocking_sleeps`: the monotonic clock of component `state`, whose pollables are tagged so
+ * `block` really waits for them (the component's `block` and `poll` imports suspend, JSPI).
+ * As natively, a sleep that would end past the call's deadline ends the call at once.
+ */
+function blockingClock(clock, state) {
+	const tagged = (ns, make) => {
+		if (state.deadline !== null && performance.now() + Number(ns) / 1e6 > state.deadline) {
+			state.timedOut = true;
+			state.poisoned = true;
+			const err = new Error(`${state.name} would sleep past its deadline`);
+			err.crosscomponentTimeout = true;
+			throw err;
+		}
+		const p = make();
+		p[BLOCKING] = state;
+		return p;
+	};
+	return {
+		...clock,
+		subscribeDuration: (d) => tagged(d, () => clock.subscribeDuration(d)),
+		subscribeInstant(when) {
+			const now = clock.now();
+			return tagged(when > now ? when - now : 0n, () => clock.subscribeInstant(when));
+		},
+	};
+}
+
 /**
  * Bindings here are synchronous, so a guest's `pollable.block()` can't wait: the shim's
  * promise from it is ignored, and its race with the pollable's disposal later rejects
@@ -180,7 +211,11 @@ export function wasiImports(shim, args, env, stdoutMode, stdoutSink, stderrMode,
 function quietBlock(shim) {
 	const proto = shim.io?.poll?.Pollable?.prototype;
 	if (!proto || proto.block?.crosscomponentSync) return;
+	const wait = proto.block;
 	proto.block = function () {
+		// A sleep of a component with `blocking_sleeps`, which awaits this (JSPI).
+		const state = this[BLOCKING];
+		if (state) return raceDeadline(state, wait.call(this));
 		this.ready(); // throws if the pollable was disposed
 		return Promise.resolve();
 	};
