@@ -89,6 +89,31 @@ const tests = {
 		await rejects(slow.call(q, MATH, "add", [1, 2]), "Trap", "after the timeout");
 	},
 
+	async "calls from async host functions"() {
+		const rt = await Runtime.create();
+		let other, self;
+		const seen = [];
+		rt.hostFunc(
+			"test:fixtures/log",
+			"log",
+			async (caller) => {
+				if (caller !== self) return;
+				seen.push(await rt.call(other, MATH, "add", [20, 22]));
+				try {
+					await rt.call(self, MATH, "add", [1, 2]);
+					seen.push("no error");
+				} catch (e) {
+					seen.push(e.kind);
+				}
+			},
+			{ async: true, withCaller: true },
+		);
+		self = await rt.load("provider", await wasm("provider"));
+		other = await rt.load("provider", await wasm("provider"));
+		eq(await rt.call(self, MATH, "greet", ["js"]), "hello, js!", "greet");
+		eq(seen, [42, "Reentrant"], "nested calls");
+	},
+
 	async "blocking sleeps"() {
 		const rt = await Runtime.create({ blockingSleeps: true, args: ["sleeper", "40"] });
 		const s = await rt.load("sleeper", await wasm("sleeper"));

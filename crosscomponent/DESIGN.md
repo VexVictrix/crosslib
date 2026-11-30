@@ -21,6 +21,8 @@ Runtime::new(Config) -> Result<Runtime>                   // !Send on every targ
 rt.host_func("game:api/world@1.0.0", "spawn", |args: &[Val]| -> Result<Vec<Val>, String>)
 rt.host_func_with_caller(iface, "spawn", |caller: ComponentId, args| ..)  // knows who calls
 rt.host_func_async(iface, "load", |caller, args| async { .. })  // guest waits (JSPI in browsers)
+rt.caller() -> Caller                                     // Copy + Send; caller.call(..).await
+                                                          // calls in while a call is suspended
 rt.host_resource("game:api/world@1.0.0", "entity", |rep| ..) -> ResourceType  // + host_funcs
                                                           // "[constructor]entity", "[method]entity.x", ...
 ResourceType::own(rep) / ::borrow(rep) -> Val             // handles: Val::Resource(Resource)
@@ -84,7 +86,9 @@ Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports, bl
    `unload_with_dependents` removes the whole subtree. To swap out a mod, unload it with
    its dependents, then load the new version followed by the dependents again.
 7. **Reentrancy:** a call chain may not re-enter a component that is already on the
-   stack (A → B → A). That's `Error::Reentrant`, not a deadlock.
+   stack (A → B → A). That's `Error::Reentrant`, not a deadlock. While a call is suspended
+   in an async host function, the runtime accepts other calls (`Runtime::caller`), and the
+   same rule applies: a component on the suspended stack is busy.
 8. **Resources** exported by a component can be used by any component linked to it:
    - constructors, methods and statics;
    - `own` and `borrow` handles, including inside records, lists, options and results;
@@ -229,6 +233,11 @@ poisoned. A component that trapped is poisoned and can only be unloaded.
   - **Version check:** the shadowed instance name pins wasmtime-wasi's interface version
     (`MONOTONIC_CLOCK`). The timeout scenario's sleeping guest fails if that ever stops
     matching.
+- **Nested calls** (`Caller`): `call` copies out what it needs (the slot, name, exports
+  and `Keys`) under a short shared borrow of the runtime, and doesn't hold it while the
+  guest runs. So an async host function's future, run by `block_on` inside the host call,
+  can call in again. A component on the stack has its slot locked, so `try_lock` makes a
+  call into it `Error::Reentrant`, as for any reentrant call.
 - The calls are synchronous inside `async fn`s. wasmtime-wasi drives its own Tokio, so don't
   call from a current-thread Tokio runtime.
 
@@ -512,6 +521,10 @@ its canonical-ABI implementation and semantics instead of writing our own.
   operation while another runs.
   - **Asynchronous methods** return promises (`future_to_promise`) that wait their turn.
   - **Synchronous methods** use `try_lock` and throw `kind: "Busy"` rather than block.
+  - **Calls during a suspended call:** JS only runs during a call if that call is suspended
+    in an async host function. So when a call holds the lock (`calling`), another `call`
+    goes in at once through the runtime's `Caller` instead of waiting, which would
+    deadlock a host function that calls the runtime. It is reentrancy-checked as usual.
 - **Errors:** JS `Error`s whose `kind` is the `Error` variant's name, plus its fields
   (`component`, `import`, `dependents`, …).
 - **Package:** 1.8 MB packed (9.8 MB wasm). `npm pack` ships `index.js`, `index.d.ts`,
@@ -620,15 +633,24 @@ needs it fails with `Error::Unsupported`. Components that don't need it are unaf
    the calling thread, in a small `block_on` that gives up at the call's deadline. A
    timeout during the wait poisons the component on both backends. The browser details
    (which components become async, cost, cache key, timeouts) are under Web.
-2. **Nested calls during suspension.** While a call is suspended in an async host function,
-   the same runtime accepts nested calls. Without this, forwarding deadlocks: A in runtime 1
-   calls B in runtime 2, which calls C back in runtime 1.
+2. **Nested calls during suspension** (done). While a call is suspended in an async host
+   function, the same runtime accepts other calls. Without this, forwarding deadlocks: A in
+   runtime 1 calls B in runtime 2, which calls C back in runtime 1. The `nested_calls`
+   scenario runs exactly that chain on both backends.
+   - **API:** `rt.caller()` returns a `Caller`, which is just the runtime's key: `Copy`,
+     `Send` and `Sync`, so `Send + Sync` host functions can capture it. `caller.call(..)`
+     finds the runtime in a thread-local registry, on the thread host functions run on.
+     `Runtime::call` keeps `&mut self`.
+   - **Borrows:** the backend sits in an `Rc<RefCell<..>>`. Both backends' `call` take only
+     short shared borrows, not while the guest runs or awaits. `load` keeps its borrow on
+     purpose, so a call in during a load is `Error::Reentrant`, not a panic. A `Caller`
+     whose runtime is gone gets `Error::Unsupported`.
    - **Reentrancy:** a call into a component on the suspended stack is `Error::Reentrant`;
      other components run normally.
-   - **API:** a cloneable `rt.caller()` (`&self`, its state behind `Rc`/`RefCell`) usable
-     inside a host function's future, or `call` moving to `&self`. The SDK's mutex lets these
-     calls through instead of throwing `Busy`.
-   - **Out of scope:** overlapping top-level calls. Those stay serial.
+   - **JS SDK:** a `call` while a call holds the lock goes in through the `Caller` (see
+     JavaScript SDK). So a JS async host function can call the runtime, and other calls
+     the page makes during a suspension run too.
+   - **Out of scope:** overlapping top-level calls from Rust. Those stay serial.
 3. **Interface signatures.** `inspect`, or `rt.export_signature(id, iface)`, also lists each
    interface's functions (WIT names, parameter and result types) and resource types, so
    consumers can forward an interface generically. A helper does the common case:
@@ -679,7 +701,7 @@ the *provider* owns, and component resources as host function parameters and res
 
 1. ✅ Async host functions, `blocking_sleeps`, caller identity (1, 4, 5): the JSPI transpile
    mode and timeouts while suspended.
-2. Nested calls during suspension (2).
+2. ✅ Nested calls during suspension (2).
 3. Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe
    `js/examples/worker-groups`: a group per worker, a watchdog, restarts and forwarding
    between groups through a main-thread hub. The recipe doubles as the test.
@@ -725,9 +747,10 @@ runs clippy and rustdoc with warnings denied, the native tests, and the browser 
    Component resources also work as host function parameters and results.
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
 5. ✅ Browser limits (metering and memory rewriting). ✅ Async host functions (JSPI) and
-   host functions told their caller, and `blocking_sleeps`. Next: nested calls during
-   suspension, so wall-clock timeouts can be enforced by running
-   runtimes in workers (see Worker isolation).
+   host functions told their caller, `blocking_sleeps`, and nested calls during
+   suspension (`Runtime::caller`). Next: interface signatures and `forwardInterface`, so
+   wall-clock timeouts can be enforced by running runtimes in workers (see Worker
+   isolation).
 6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: the SDK in workers,
    `forwardInterface`, and the `worker-groups` recipe (see Worker isolation).
 7. ✅ Release prep: crates.io and npm metadata, packaging verified, CI

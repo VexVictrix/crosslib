@@ -843,6 +843,78 @@ pub async fn async_host_functions(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// Calls into a runtime while one of its calls is suspended in an async host function
+/// (`Runtime::caller`): forwarding between two runtimes and back, and reentrancy.
+pub async fn nested_calls(f: &Fixtures) -> Result {
+	let math = "test:fixtures/math";
+	// Runtime 1: a provider, p1.
+	let mut rt1 = runtime(true);
+	let p1 = match rt1.load("provider", &f["provider"]).await {
+		Ok(id) => id,
+		Err(e) => return Err(format!("loading p1: {e}")),
+	};
+	let back = rt1.caller();
+
+	// Runtime 2: a provider, p2, whose `log` calls back into runtime 1.
+	let mut rt2 = Runtime::new(capture()).unwrap();
+	let nested = Arc::new(Mutex::new(Vec::new()));
+	let n = nested.clone();
+	ok!(rt2.host_func_async("test:fixtures/log", "log", move |_, _| {
+		let n = n.clone();
+		async move {
+			let r = back.call(p1, "test:fixtures/math", "add", &[Val::U32(1), Val::U32(2)]).await;
+			n.lock().unwrap().push(format!("{r:?}"));
+			Ok(vec![])
+		}
+	}));
+	let p2 = match rt2.load("provider", &f["provider"]).await {
+		// Pre-transpiled components (the lean browser build) can't import async functions.
+		Err(Error::Unsupported(m)) if m.contains("pre-transpiled") => return Ok(()),
+		r => ok!(r),
+	};
+
+	// Runtime 1 gets `math` from runtime 2: a consumer there, c1, calls p2 through it.
+	let forward = rt2.caller();
+	for func in ["add", "greet", "translate", "area"] {
+		ok!(rt1.host_func_async(math, func, move |_, args| async move {
+			forward.call(p2, "test:fixtures/math", func, &args).await.map_err(|e| e.to_string())
+		}));
+	}
+	let c1 = ok!(rt1.load("consumer", &f["consumer"]).await);
+	// c1 (runtime 1) -> p2 (runtime 2) -> log -> p1 (runtime 1, while c1 waits).
+	let out = ok!(rt1.call(c1, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("42 hello, consumer! (6, 3) Ok(18) Err(\"empty shape\")")], "run {out:?}");
+	let got = nested.lock().unwrap().clone();
+	ensure!(got == ["Ok([U32(3)])"], "nested calls {got:?}");
+
+	// Calling a component that is waiting is reentrant: p2 -> log -> p2.
+	let mut rt = Runtime::new(capture()).unwrap();
+	let me = rt.caller();
+	let id = Arc::new(Mutex::new(None));
+	let (i, n) = (id.clone(), nested.clone());
+	ok!(rt.host_func_async("test:fixtures/log", "log", move |_, _| {
+		let (i, n) = (i.clone(), n.clone());
+		async move {
+			let target = i.lock().unwrap().expect("loaded");
+			let r = me.call(target, "test:fixtures/math", "add", &[Val::U32(1), Val::U32(2)]).await;
+			n.lock().unwrap().push(format!("{}", matches!(r, Err(Error::Reentrant(_)))));
+			Ok(vec![])
+		}
+	}));
+	let p = ok!(rt.load("provider", &f["provider"]).await);
+	*id.lock().unwrap() = Some(p);
+	let r = ok!(rt.call(p, math, "greet", &["x".into()]).await);
+	ensure!(r == [Val::from("hello, x!")], "greet {r:?}");
+	let got = nested.lock().unwrap().clone();
+	ensure!(got.last().map(String::as_str) == Some("true"), "reentrant call: {got:?}");
+
+	// Once the runtime is gone, its callers fail.
+	drop(rt);
+	let r = me.call(p, math, "add", &[Val::U32(1), Val::U32(2)]).await;
+	ensure!(matches!(r, Err(Error::Unsupported(_))), "after drop: {r:?}");
+	Ok(())
+}
+
 /// Milliseconds on a clock that works on every target.
 fn now_ms() -> f64 {
 	#[cfg(target_family = "wasm")]
@@ -886,5 +958,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("component_resources_in_host_functions", component_resources_in_host_functions(f).await),
 		("host_function_caller", host_function_caller(f).await),
 		("async_host_functions", async_host_functions(f).await),
+		("nested_calls", nested_calls(f).await),
 	]
 }

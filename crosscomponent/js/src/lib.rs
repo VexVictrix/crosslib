@@ -2,16 +2,37 @@
 //! (`Runtime.create`, ...); see README.md.
 
 use async_lock::Mutex;
-use crosscomponent::{ComponentId, Config, Error, JsHandles, Output, ResourceType, Runtime};
+use crosscomponent::{Caller, ComponentId, Config, Error, JsHandles, Output, ResourceType, Runtime};
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
-/// A runtime, shared by the promises of its operations, which run one at a time.
+/// A runtime, shared by the promises of its operations, which run one at a time, except
+/// for calls made while a call is suspended in an async host function.
 #[wasm_bindgen(js_name = RawRuntime)]
 pub struct RawRuntime {
 	inner: Rc<Mutex<Runtime>>,
+	/// Calls in while a call holding `inner` is suspended.
+	caller: Caller,
+	/// How many calls hold `inner` (0 or 1).
+	calling: Rc<Cell<u32>>,
+}
+
+/// Counts a call in `RawRuntime::calling` while it lives.
+struct Calling(Rc<Cell<u32>>);
+
+impl Calling {
+	fn new(c: &Rc<Cell<u32>>) -> Self {
+		c.set(c.get() + 1);
+		Calling(c.clone())
+	}
+}
+
+impl Drop for Calling {
+	fn drop(&mut self) {
+		self.0.set(self.0.get() - 1);
+	}
 }
 
 #[wasm_bindgen(js_class = RawRuntime)]
@@ -19,7 +40,8 @@ impl RawRuntime {
 	#[wasm_bindgen(constructor)]
 	pub fn new(config: JsValue) -> Result<RawRuntime, JsValue> {
 		let rt = Runtime::new(to_config(&config)?).map_err(to_js)?;
-		Ok(RawRuntime { inner: Rc::new(Mutex::new(rt)) })
+		let caller = rt.caller();
+		Ok(RawRuntime { inner: Rc::new(Mutex::new(rt)), caller, calling: Rc::default() })
 	}
 
 	#[wasm_bindgen(js_name = hostFunc)]
@@ -74,9 +96,15 @@ impl RawRuntime {
 	}
 
 	pub fn call(&self, id: f64, interface: String, func: String, args: Array) -> Promise {
-		let inner = self.inner.clone();
+		let (inner, caller, calling) = (self.inner.clone(), self.caller, self.calling.clone());
 		future_to_promise(async move {
+			// JS only runs during a call if that call is suspended (in an async host function):
+			// this call goes in at once, as the guest is waiting, rather than wait for the lock.
+			if calling.get() > 0 && inner.try_lock().is_none() {
+				return caller.call_js(to_id(id), &interface, &func, &args).await.map_err(to_js);
+			}
 			let mut rt = inner.lock().await;
+			let _calling = Calling::new(&calling);
 			rt.call_js(to_id(id), &interface, &func, &args).await.map_err(to_js)
 		})
 	}

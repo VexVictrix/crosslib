@@ -7,6 +7,7 @@
 //! store's proxy table, whose entries hold the owner component's `ResourceAny`. Values are
 //! translated on every cross-component call (see `Mover`).
 
+use std::cell::RefCell;
 use crate::{ComponentId, HostFunc, Config, DropFn, Error, HostDefs, InterfaceName, Output, Resource, Val};
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque},
@@ -588,31 +589,36 @@ impl Runtime {
 		Ok(id)
 	}
 
-	pub async fn call(&mut self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
-		let c = self.get(id)?;
-		let mut guard = lock(&c.slot, &c.name)?;
+	/// Calls into component `id`. Takes the runtime only briefly, not while the guest runs,
+	/// so an async host function can call in again (`Caller`).
+	pub async fn call(rt: &RefCell<Self>, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
+		let (shared, name, exports, keys) = {
+			let rt = rt.try_borrow().map_err(|_| busy())?;
+			let c = rt.get(id)?;
+			(c.slot.clone(), c.name.clone(), c.exports.clone(), rt.keys.clone())
+		};
+		let mut guard = lock(&shared, &name)?;
 		let slot = &mut *guard;
 		let parent = if interface.is_empty() {
 			None
 		} else {
 			let wanted = InterfaceName::parse(interface)?;
-			let export = c
-				.exports
+			let export = exports
 				.iter()
 				.find(|e| wanted.accepts(e))
-				.ok_or_else(|| Error::NoSuchExport(format!("{}: {interface}", c.name)))?;
+				.ok_or_else(|| Error::NoSuchExport(format!("{name}: {interface}")))?;
 			slot.instance.get_export_index(&mut slot.store, None, &export.to_string())
 		};
 		let f = slot
 			.instance
 			.get_export_index(&mut slot.store, parent.as_ref(), func)
 			.and_then(|i| slot.instance.get_func(&mut slot.store, i))
-			.ok_or_else(|| Error::NoSuchExport(format!("{}: {interface}#{func}", c.name)))?;
+			.ok_or_else(|| Error::NoSuchExport(format!("{name}: {interface}#{func}")))?;
 		let ty = f.ty(&slot.store);
 		if ty.params().len() != args.len() {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", ty.params().len(), args.len())));
 		}
-		let mut conv = Conv::new(&self.keys, id, Some((&c.slot, &c.name)));
+		let mut conv = Conv::new(&keys, id, Some((&shared, &name)));
 		let args = args.iter().map(|v| conv.lower(v, &mut slot.store)).collect::<Result<Vec<_>, _>>();
 		let mut results = vec![WVal::Bool(false); ty.results().len()];
 		let called = args.and_then(|args| slot.call(f, &args, &mut results));
@@ -752,6 +758,11 @@ fn output(wasi: &mut wasmtime_wasi::WasiCtxBuilder, out: Output, stderr: bool) -
 			Some(pipe)
 		}
 	}
+}
+
+/// A nested call (`Caller`) while the runtime is busy loading or unloading.
+fn busy() -> Error {
+	Error::Reentrant("the runtime is busy (loading or unloading)".into())
 }
 
 /// Calls host function `f` for component `id`, whose store is `store`.

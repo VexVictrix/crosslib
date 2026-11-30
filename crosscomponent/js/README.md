@@ -78,7 +78,9 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
 - **Pre-transpiled components** (made with the `crosscomponent-transpile` crate) load
   like components, without transpiling in the page.
 - **Concurrency:** operations run one at a time. A synchronous method called while one is
-  running throws `"Busy"`.
+  running throws `"Busy"`. The exception: while a call waits in an async host function,
+  other calls go in at once, so an async host function can itself call the runtime. A
+  call into a component that is waiting fails with `"Reentrant"`.
 
 ## Building and testing
 

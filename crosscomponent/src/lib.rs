@@ -61,7 +61,7 @@ pub use backend::JsHandles;
 #[cfg(feature = "bindgen")]
 pub use crosscomponent_macro::bindgen;
 
-use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, fmt, marker::PhantomData, rc::Rc, sync::Arc};
 
 /// Identifies a component loaded into a [`Runtime`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -288,7 +288,10 @@ impl Config {
 ///
 /// Not `Send` on any target, because in the browser it holds JavaScript objects.
 pub struct Runtime {
-	inner: backend::Runtime,
+	/// Shared with [`Caller`]s (through `RUNTIMES`), which call in while a call is suspended.
+	inner: Rc<RefCell<backend::Runtime>>,
+	/// This runtime's key in `RUNTIMES`.
+	key: u64,
 	host: HostDefs,
 	/// What each component was loaded from, for [`reload`](Runtime::reload).
 	sources: BTreeMap<ComponentId, Source>,
@@ -305,8 +308,16 @@ struct Source {
 impl Runtime {
 	/// Creates a runtime. `config` is used by [`load`](Self::load).
 	pub fn new(config: Config) -> Result<Self, Error> {
+		let inner = Rc::new(RefCell::new(backend::Runtime::new(config)?));
+		let key = NEXT_RUNTIME.with(|n| {
+			let k = n.get();
+			n.set(k + 1);
+			k
+		});
+		RUNTIMES.with(|r| r.borrow_mut().insert(key, Rc::downgrade(&inner)));
 		Ok(Self {
-			inner: backend::Runtime::new(config)?,
+			inner,
+			key,
 			host: HostDefs::default(),
 			sources: BTreeMap::new(),
 			_not_send: PhantomData,
@@ -383,7 +394,7 @@ impl Runtime {
 		drop: impl Fn(u32) + Send + Sync + 'static,
 	) -> Result<ResourceType, Error> {
 		let iface = InterfaceName::parse(interface)?;
-		let ty = self.inner.define_resource(Arc::new(drop));
+		let ty = self.inner.borrow_mut().define_resource(Arc::new(drop));
 		self.host.resources.write().unwrap().entry(iface).or_default().insert(name.to_string(), ty);
 		Ok(ty)
 	}
@@ -429,7 +440,7 @@ impl Runtime {
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn host_resource_js(&mut self, interface: &str, name: &str, drop: js_sys::Function) -> Result<ResourceType, Error> {
 		let iface = InterfaceName::parse(interface)?;
-		let ty = self.inner.define_resource_js(drop.into());
+		let ty = self.inner.borrow_mut().define_resource_js(drop.into());
 		self.host.resources.write().unwrap().entry(iface).or_default().insert(name.to_string(), ty);
 		Ok(ty)
 	}
@@ -446,14 +457,14 @@ impl Runtime {
 		func: &str,
 		args: &js_sys::Array,
 	) -> Result<wasm_bindgen::JsValue, Error> {
-		self.inner.call_js(id, interface, func, args).await
+		backend::Runtime::call_js(&self.inner, id, interface, func, args).await
 	}
 
 	/// Browser only (for the JS SDK): makes and reads JavaScript handles of host resource
 	/// type `ty`.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn js_handles(&self, ty: ResourceType) -> JsHandles {
-		self.inner.js_handles(ty)
+		self.inner.borrow().js_handles(ty)
 	}
 
 	/// The context typed bindings convert values with (see [`typed`]).
@@ -464,7 +475,7 @@ impl Runtime {
 	/// Loads, links and instantiates a component with the runtime's [`Config`]. Its exported
 	/// interfaces become available to components loaded after it. `name` is for messages.
 	pub async fn load(&mut self, name: &str, bytes: &[u8]) -> Result<ComponentId, Error> {
-		let config = self.inner.config().clone();
+		let config = self.inner.borrow().config().clone();
 		self.load_with(name, bytes, config).await
 	}
 
@@ -478,7 +489,7 @@ impl Runtime {
 		if config.allow_imports.is_some() {
 			config.check_imports(name, &inspect(bytes).map_err(|e| prefix(name, e))?)?;
 		}
-		let id = self.inner.load(name, bytes, config.clone(), &self.host, id).await?;
+		let id = load_into(&self.inner, name, bytes, config.clone(), &self.host, id).await?;
 		self.sources.insert(id, source);
 		Ok(id)
 	}
@@ -487,7 +498,7 @@ impl Runtime {
 	/// [`Config`]. Returns their ids in the order given. If one fails, the ones loaded so far
 	/// are unloaded again. See [`load_all_with`](Self::load_all_with).
 	pub async fn load_all(&mut self, components: &[(&str, &[u8])]) -> Result<Vec<ComponentId>, Error> {
-		let config = self.inner.config().clone();
+		let config = self.inner.borrow().config().clone();
 		let with: Vec<_> = components.iter().map(|&(n, b)| (n, b, config.clone())).collect();
 		self.load_all_with(&with).await
 	}
@@ -612,7 +623,7 @@ impl Runtime {
 	/// may omit or loosen the version (`test:fixtures/math` matches `test:fixtures/math@0.1.0`).
 	/// An empty `interface` calls a function exported at the top level of the component.
 	pub async fn call(&mut self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
-		self.inner.call(id, interface, func, args).await
+		backend::Runtime::call(&self.inner, id, interface, func, args).await
 	}
 
 	/// Runs a WASI command (`wasi:cli/run`). `Ok` if it returned success or exited with 0.
@@ -631,7 +642,7 @@ impl Runtime {
 	/// Unloads component `id`. Fails with [`Error::InUse`] if components linked to it are
 	/// still loaded; see [`unload_with_dependents`](Self::unload_with_dependents).
 	pub fn unload(&mut self, id: ComponentId) -> Result<(), Error> {
-		let dependents = self.inner.dependents(id)?;
+		let dependents = self.inner.borrow().dependents(id)?;
 		if !dependents.is_empty() {
 			return Err(Error::InUse { id, dependents });
 		}
@@ -639,7 +650,7 @@ impl Runtime {
 	}
 
 	fn unload_one(&mut self, id: ComponentId) -> Result<(), Error> {
-		self.inner.unload(id)?;
+		self.inner.borrow_mut().unload(id)?;
 		self.sources.remove(&id);
 		Ok(())
 	}
@@ -656,7 +667,8 @@ impl Runtime {
 	}
 
 	fn collect_dependents(&self, id: ComponentId, order: &mut Vec<ComponentId>) -> Result<(), Error> {
-		for d in self.inner.dependents(id)? {
+		let dependents = self.inner.borrow().dependents(id)?;
+		for d in dependents {
 			self.collect_dependents(d, order)?;
 		}
 		if !order.contains(&id) {
@@ -667,27 +679,105 @@ impl Runtime {
 
 	/// The loaded components, oldest first.
 	pub fn components(&self) -> Vec<ComponentId> {
-		self.inner.components()
+		self.inner.borrow().components()
 	}
 
 	/// The interfaces component `id` exports, with their full names.
 	pub fn exports(&self, id: ComponentId) -> Result<Vec<InterfaceName>, Error> {
-		self.inner.exports(id)
+		self.inner.borrow().exports(id)
 	}
 
 	/// The components `id` was linked to when it was loaded.
 	pub fn dependencies(&self, id: ComponentId) -> Result<Vec<ComponentId>, Error> {
-		self.inner.dependencies(id)
+		self.inner.borrow().dependencies(id)
 	}
 
 	/// Output captured from component `id` with [`Output::Capture`] (empty otherwise).
 	pub fn stdout(&self, id: ComponentId) -> Result<String, Error> {
-		self.inner.output(id, false)
+		self.inner.borrow().output(id, false)
 	}
 
 	/// Like [`stdout`](Self::stdout), for stderr.
 	pub fn stderr(&self, id: ComponentId) -> Result<String, Error> {
-		self.inner.output(id, true)
+		self.inner.borrow().output(id, true)
+	}
+}
+
+/// Loads into the backend, borrowing it throughout on purpose: a call through a [`Caller`]
+/// meanwhile (from a start function's async host function) fails with `Reentrant` instead of
+/// seeing a half-loaded runtime.
+#[allow(clippy::await_holding_refcell_ref)]
+async fn load_into(
+	inner: &RefCell<backend::Runtime>,
+	name: &str,
+	bytes: &[u8],
+	config: Config,
+	host: &HostDefs,
+	id: Option<ComponentId>,
+) -> Result<ComponentId, Error> {
+	inner.borrow_mut().load(name, bytes, config, host, id).await
+}
+
+thread_local! {
+	/// The runtimes on this thread, for [`Caller`]s.
+	static RUNTIMES: RefCell<BTreeMap<u64, std::rc::Weak<RefCell<backend::Runtime>>>> = RefCell::default();
+	static NEXT_RUNTIME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for Runtime {
+	fn drop(&mut self) {
+		let _ = RUNTIMES.try_with(|r| r.borrow_mut().remove(&self.key));
+	}
+}
+
+impl Runtime {
+	/// A handle that calls into this runtime while one of its calls is suspended in an async
+	/// host function ([`host_func_async`](Self::host_func_async)): capture it in the host
+	/// function and call [`Caller::call`] from its future.
+	pub fn caller(&self) -> Caller {
+		Caller { key: self.key }
+	}
+}
+
+/// Calls into a [`Runtime`] while one of its calls is suspended in an async host function
+/// (see [`Runtime::caller`]), for example to forward a call to a component in another
+/// runtime and back.
+///
+/// It is just the runtime's key: `Copy`, `Send` and `Sync`, so host functions can capture
+/// it. It finds the runtime on the calling thread, where host functions run.
+///
+/// A call into a component that is on the suspended call's stack (itself waiting) is
+/// [`Error::Reentrant`], as is any call while the runtime is busy otherwise, such as
+/// loading. Once the runtime is dropped, calls fail with [`Error::Unsupported`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+	key: u64,
+}
+
+impl Caller {
+	fn runtime(&self) -> Result<Rc<RefCell<backend::Runtime>>, Error> {
+		RUNTIMES
+			.with(|r| r.borrow().get(&self.key).and_then(|w| w.upgrade()))
+			.ok_or_else(|| Error::Unsupported("the runtime is gone, or on another thread".into()))
+	}
+
+	/// Like [`Runtime::call`].
+	pub async fn call(&self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
+		let rt = self.runtime()?;
+		backend::Runtime::call(&rt, id, interface, func, args).await
+	}
+
+	/// Browser only (for the JS SDK): like [`Runtime::call_js`].
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub async fn call_js(
+		&self,
+		id: ComponentId,
+		interface: &str,
+		func: &str,
+		args: &js_sys::Array,
+	) -> Result<wasm_bindgen::JsValue, Error> {
+		let rt = self.runtime()?;
+		backend::Runtime::call_js(&rt, id, interface, func, args).await
 	}
 }
 

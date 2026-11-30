@@ -619,25 +619,26 @@ impl Runtime {
 		Ok((c, wit, c.export_object(&export)))
 	}
 
-	pub async fn call(&mut self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
-		let (c, wit, target) = self.callee(id, interface, func)?;
+	pub async fn call(rt: &RefCell<Self>, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
+		let c = Callee::of(rt, id, interface, func)?;
+		let (wit, target) = (&c.wit, &c.target);
 		if wit.params.len() != args.len() {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", wit.params.len(), args.len())));
 		}
 		let resolve = &c.types.resolve;
 		let js_args = Array::new();
 		{
-			let hosts = self.hosts.borrow();
+			let hosts = c.hosts.borrow();
 			let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: false };
 			for (p, v) in wit.params.iter().zip(args) {
 				js_args.push(&to_js(cx, &p.ty, v)?);
 			}
 		}
-		let (f, this, construct) = js_callee(resolve, wit, &target, &js_args, &c.name)?;
-		self.pending.borrow_mut().take();
+		let (f, this, construct) = js_callee(resolve, wit, target, &js_args, &c.name)?;
+		c.pending.borrow_mut().take();
 		// Not borrowing `hosts` meanwhile: an async component may be waiting on the host.
 		let settled = settle(invoke(&c.state, &f, &this, construct, &js_args)).await;
-		let hosts = self.hosts.borrow();
+		let hosts = c.hosts.borrow();
 		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: false };
 		match settled {
 			Ok(ret) => Ok(match &wit.result {
@@ -654,20 +655,21 @@ impl Runtime {
 				{
 					return Ok(vec![Val::Result(Err(opt_from_js(cx, err, &get(&info, "payload"))?))]);
 				}
-				Err(self.error(&c.name, &e))
+				Err(error_from(&c.pending, &c.name, &e))
 			}
 		}
 	}
 
-	pub async fn call_js(&mut self, id: ComponentId, interface: &str, func: &str, args: &Array) -> Result<JsValue, Error> {
-		let (c, wit, target) = self.callee(id, interface, func)?;
+	pub async fn call_js(rt: &RefCell<Self>, id: ComponentId, interface: &str, func: &str, args: &Array) -> Result<JsValue, Error> {
+		let c = Callee::of(rt, id, interface, func)?;
+		let (wit, target) = (&c.wit, &c.target);
 		if wit.params.len() != args.length() as usize {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", wit.params.len(), args.length())));
 		}
 		let resolve = &c.types.resolve;
 		// jco would coerce mistyped arguments ("x" for a u32 becomes 0): check them first.
 		{
-			let hosts = self.hosts.borrow();
+			let hosts = c.hosts.borrow();
 			let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: true };
 			for (p, a) in wit.params.iter().zip(args.iter()) {
 				from_js(cx, &p.ty, &a).map_err(|e| match e {
@@ -678,8 +680,8 @@ impl Runtime {
 		}
 		let returns_result = wit.result.as_ref().and_then(|t| result_types(resolve, t)).is_some();
 		let js_args = express_args(args, &c.state);
-		let (f, this, construct) = js_callee(resolve, wit, &target, &js_args, &c.name)?;
-		self.pending.borrow_mut().take();
+		let (f, this, construct) = js_callee(resolve, wit, target, &js_args, &c.name)?;
+		c.pending.borrow_mut().take();
 		match settle(invoke(&c.state, &f, &this, construct, &js_args)).await {
 			Ok(ret) => {
 				let ret = canonical_deep(&ret);
@@ -690,7 +692,7 @@ impl Runtime {
 				if returns_result && get(&info, "kind").as_string().as_deref() == Some("component") {
 					return Ok(tagged("err", Some(canonical_deep(&get(&info, "payload")))));
 				}
-				Err(self.error(&c.name, &e))
+				Err(error_from(&c.pending, &c.name, &e))
 			}
 		}
 	}
@@ -701,22 +703,59 @@ impl Runtime {
 
 	/// Turns a thrown JS value into an `Error`, preferring a pending host-function error.
 	fn error(&self, name: &str, e: &JsValue) -> Error {
-		if let Some(err) = self.pending.borrow_mut().take() {
-			return err;
-		}
-		let info = classify_error(e);
-		let text = |k| get(&info, k).as_string().unwrap_or_default();
-		match text("kind").as_str() {
-			"fuel" => Error::OutOfFuel,
-			"timeout" => Error::Timeout,
-			"exit" => Error::Exit(get(&info, "code").as_f64().unwrap_or(1.0) as i32),
-			"reentrant" => Error::Reentrant(text("message")),
-			"host" => Error::Host(text("message")),
-			"component" => Error::Trap(format!("{name}: unexpected error result {:?}", get(&info, "payload"))),
-			_ => Error::Trap(format!("{name}: {}", text("message"))),
-		}
+		error_from(&self.pending, name, e)
 	}
+}
 
+/// What a call needs of the runtime, copied out so the runtime isn't borrowed while the
+/// guest runs: an async host function may call in again meanwhile (`Caller`).
+struct Callee {
+	name: String,
+	types: Rc<Types>,
+	state: Object,
+	wit: WitFunc,
+	target: JsValue,
+	hosts: HostTypes,
+	pending: Rc<RefCell<Option<Error>>>,
+}
+
+impl Callee {
+	fn of(rt: &RefCell<Runtime>, id: ComponentId, interface: &str, func: &str) -> Result<Callee, Error> {
+		let rt = rt
+			.try_borrow()
+			.map_err(|_| Error::Reentrant("the runtime is busy (loading or unloading)".into()))?;
+		let (c, wit, target) = rt.callee(id, interface, func)?;
+		Ok(Callee {
+			name: c.name.clone(),
+			types: c.types.clone(),
+			state: c.state.clone(),
+			wit: wit.clone(),
+			target,
+			hosts: rt.hosts.clone(),
+			pending: rt.pending.clone(),
+		})
+	}
+}
+
+/// Turns a thrown JS value into an `Error`, preferring a pending host-function error.
+fn error_from(pending: &RefCell<Option<Error>>, name: &str, e: &JsValue) -> Error {
+	if let Some(err) = pending.borrow_mut().take() {
+		return err;
+	}
+	let info = classify_error(e);
+	let text = |k| get(&info, k).as_string().unwrap_or_default();
+	match text("kind").as_str() {
+		"fuel" => Error::OutOfFuel,
+		"timeout" => Error::Timeout,
+		"exit" => Error::Exit(get(&info, "code").as_f64().unwrap_or(1.0) as i32),
+		"reentrant" => Error::Reentrant(text("message")),
+		"host" => Error::Host(text("message")),
+		"component" => Error::Trap(format!("{name}: unexpected error result {:?}", get(&info, "payload"))),
+		_ => Error::Trap(format!("{name}: {}", text("message"))),
+	}
+}
+
+impl Runtime {
 	/// Unloads `id`, first dropping (in their owners) the resources it still holds.
 	pub fn define_resource(&mut self, drop: DropFn) -> ResourceType {
 		// Leaked to JS on purpose: finalizers may call it after the runtime is gone.
