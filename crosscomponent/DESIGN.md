@@ -46,10 +46,23 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
    its dependents, then load the new version followed by the dependents again.
 4. **Reentrancy:** a call chain may not re-enter a component that is already on the
    stack (A → B → A). That's `Error::Reentrant`, not a deadlock.
-5. **Not yet supported:** resources (handles) crossing between components or between a
-   component and a host interface, futures and streams, and functions imported at the top
-   level of a component rather than through an interface. WASI's own resources work, because
-   they never leave the component's sandbox.
+5. **Resources** exported by a component can be used by any component linked to it:
+   - constructors, methods and statics;
+   - `own` and `borrow` handles, including inside records, lists, options and results;
+   - passing through components that don't own them (a relay).
+
+   A resource lives in its owner. Everyone else holds a stand-in, and dropping the last
+   stand-in runs the owner's destructor. When a component is unloaded, the resources it
+   still holds are dropped in their owners.
+6. **Not yet supported:**
+   - resources defined by the host (`host_func` interfaces with resources);
+   - resources as `Val`s in `Runtime::call`;
+   - a component passing *its own* resources to a component it imports (that component
+     can't name the type);
+   - futures and streams;
+   - functions imported at the top level of a component rather than through an interface.
+
+   WASI's own resources work, because they never leave the component's sandbox.
 
 ## Sandbox
 
@@ -66,6 +79,19 @@ A component that trapped is poisoned and can only be unloaded.
   that locks the provider's slot, refuels it, and calls the provider's `Func` with the same
   `wasmtime::component::Val`s. Without resources, values are plain data, so they can move
   between stores. `try_lock` failing is how reentrancy is detected.
+- **Resources.** Resources can't cross stores. So where a component imports another's
+  resource type, its linker defines a *proxy* type instead:
+  `ResourceType::host_dynamic(key)`, with one `key` per owner resource type (`Keys`).
+  - Each store has a proxy table: rep → `Handle` (owner component, owner slot, the
+    owner's `ResourceAny`).
+  - On every call between components, `Mover` walks the arguments and the results and
+    translates each handle. It becomes the owner's `ResourceAny` in the owner's store, and
+    a proxy everywhere else. `own` moves the table entry; `borrow` lends the owner's handle
+    or a temporary proxy, which is removed after the call.
+  - A proxy's destructor, and unloading the component that holds it, call
+    `resource_drop` in the owner's store.
+  - If a provider re-exports a third component's type, its `get_resource` is itself a
+    proxy type. That maps back to the same key, so the type stays the same everywhere.
 - Host functions convert to and from `crosscomponent::Val`. An error returned by a host
   function, or by a nested component, is carried through the guest's trap as the original
   `Error`, so the outermost caller sees `Error::Host(..)` and not a wrapped trap.
@@ -114,10 +140,33 @@ its canonical-ABI implementation and semantics instead of writing our own.
   (`test:fixtures/math`), using the list `transpile` returns. Each key is matched to the
   versioned WIT import and resolved as natively:
   - **Host interface:** an object of `variadic` JS functions that wrap Rust closures.
-  - **Provider component:** the provider's own export object, wrapped by
-    `guardInterface`. Values pass straight through, because jco's conventions are the same
-    on both sides. The guard tracks a per-component `busy` flag, so re-entering a busy
-    component raises `Error::Reentrant`.
+  - **Provider component:** the provider's export object, linked through `linkInterface`
+    (below).
+- **Linking and resources** (`web.js`). Values between components keep jco's conventions,
+  so they mostly pass straight through. Every function is wrapped, though, so a call
+  into the provider:
+  - goes through `callGuarded`, which refuels the provider and checks its `busy` flag
+    (`Error::Reentrant`);
+  - translates resources (`express`).
+
+  How resources are translated:
+  - A resource object `R` is an instance of the class its owner exports. Owners are
+    recorded with `registerClasses`.
+  - Any other component sees `R` as a wrapper `W`, created from that component's *link
+    class* for R's class. The link class's constructor, methods, statics and dispose call
+    through to the provider. A `WeakMap` maps wrappers back to `R`.
+  - Wrappers are needed for three reasons. jco's glue keys its capture table by
+    `Symbol.for('cabiRep')`, which collides across providers. Every call into the owner
+    must be guarded and refuelled. And a component's resources need dropping when it is
+    unloaded: the wrappers it received as results are tracked by `WeakRef`, and disposed
+    by `disposeOwned`.
+  - Dropping a handle in a consumer calls `W[Symbol.dispose]`, which calls
+    `R[Symbol.dispose]` in the owner. That's deterministic, with no GC involved.
+- **Patching the generated JS** (`jsfix.rs`). When a provider returns a `list` of owned
+  resources, jco's glue declares the per-element `var rscN`/`var handleN` inside the
+  loop. The dispose closures all capture the last element, so all but one element leaked.
+  Those declarations are turned into `let` inside `for` loop bodies, using a small scanner
+  that skips strings, templates and comments.
 - **Errors.** A host function's error is stored in the runtime's `pending` slot, and a
   marked JS `Error` is thrown to unwind the guest. It isn't a `WebAssembly.RuntimeError`,
   so jco doesn't mark the component trapped. jco's result-import glue rethrows `Error`
@@ -189,8 +238,9 @@ scenario runs on both backends.
 2. ✅ Web backend (jco transpiler in-process + preview2-shim), same scenarios in Chromium.
    Next: a feature to drop the transpiler for hosts that ship pre-transpiled components,
    and caching transpiled output.
-3. Resources across components: one handle table per runtime, mediated by the host.
-   Typed bindings over `Val` (a `bindgen!`-style macro from WIT).
+3. ✅ Resources across components (proxies natively, wrappers in browsers).
+   Next: resources defined by the host and resources as `Val`s, then typed bindings over
+   `Val` (a `bindgen!`-style macro from WIT).
 4. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
    runtime, for wall-clock timeouts.
 5. JS SDK (npm) wrapping the web backend.

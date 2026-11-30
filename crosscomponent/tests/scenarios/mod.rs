@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 /// Fixture name -> component bytes (see fixtures/).
 pub type Fixtures = HashMap<&'static str, Vec<u8>>;
-pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog"];
+pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user"];
 
 macro_rules! ensure {
 	($cond:expr, $($msg:tt)+) => {
@@ -148,6 +148,44 @@ pub async fn memory_limit(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+pub async fn resources_between_components(f: &Fixtures) -> Result {
+	let mut rt = runtime(false);
+	let p = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	let u = ok!(rt.load("counter-user", &f["counter_user"]).await);
+
+	// Constructors, methods, statics, borrows, an own handed back to the owner, resources
+	// inside a tuple/list/option, and drops.
+	let out = ok!(rt.call(u, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("a=2 alive=3 consumed=12 split=12 after=0")], "run {out:?}");
+	ensure!(live_count(&mut rt, p).await? == 0, "leaked counters");
+
+	// Resources a component still holds are dropped in their owner when it is unloaded.
+	ok!(rt.call(u, "test:fixtures/holder", "hold", &[Val::U32(3)]).await);
+	ensure!(live_count(&mut rt, p).await? == 3, "held counters");
+	ok!(rt.unload(u));
+	ensure!(live_count(&mut rt, p).await? == 0, "counters left after unloading the holder");
+	Ok(())
+}
+
+/// A resource owned by one component, passed through a second to a third.
+pub async fn resources_through_a_relay(f: &Fixtures) -> Result {
+	let mut rt = runtime(false);
+	let p = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	ok!(rt.load("counter-relay", &f["counter_relay"]).await);
+	let u = ok!(rt.load("relay-user", &f["relay_user"]).await);
+	let out = ok!(rt.call(u, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("bumped=6 total=7 after=0")], "run {out:?}");
+	ensure!(live_count(&mut rt, p).await? == 0, "leaked counters");
+	Ok(())
+}
+
+async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
+	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
+		Ok([Val::U32(n)]) => Ok(*n),
+		other => Err(format!("live: {other:?}")),
+	}
+}
+
 /// Runs every scenario that works on the current target.
 pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 	vec![
@@ -159,5 +197,7 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("wrong_argument_types", wrong_argument_types(f).await),
 		("fuel_stops_runaway_guest", fuel_stops_runaway_guest(f).await),
 		("memory_limit", memory_limit(f).await),
+		("resources_between_components", resources_between_components(f).await),
+		("resources_through_a_relay", resources_through_a_relay(f).await),
 	]
 }

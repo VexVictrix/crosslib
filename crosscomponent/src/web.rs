@@ -40,8 +40,14 @@ extern "C" {
 		stderr_sink: &JsValue,
 	) -> Object;
 	fn variadic(f: &JsValue) -> Function;
-	#[wasm_bindgen(js_name = guardInterface)]
-	fn guard_interface(iface: &JsValue, state: &Object) -> Object;
+	#[wasm_bindgen(js_name = newState)]
+	fn new_state(name: &str, fuel: &JsValue) -> Object;
+	#[wasm_bindgen(js_name = registerClasses)]
+	fn register_classes(iface: &JsValue, state: &Object);
+	#[wasm_bindgen(js_name = linkInterface)]
+	fn link_interface(iface: &JsValue, provider: &Object, consumer: &Object) -> Object;
+	#[wasm_bindgen(js_name = disposeOwned)]
+	fn dispose_owned(state: &Object);
 	#[wasm_bindgen(js_name = callGuarded, catch)]
 	fn call_guarded(state: &Object, f: &Function, args: &Array) -> Result<JsValue, JsValue>;
 	#[wasm_bindgen(js_name = classifyError)]
@@ -134,6 +140,9 @@ impl Runtime {
 		};
 		let out = transpile(bytes, opts).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))?;
 
+		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
+		let state = new_state(name, &fuel);
+
 		// Imports, keyed the way the generated code looks them up (unversioned names).
 		let imports = Object::new();
 		let mut closures = Vec::new();
@@ -164,6 +173,10 @@ impl Runtime {
 					.find(|(n, _)| n.base == base)
 					.ok_or_else(|| Error::Unsupported(format!("{name}: import {key} is not an interface")))?;
 				if let Some((_, funcs)) = host.iter().find(|(n, _)| wanted.accepts(n)) {
+					let iface_types = &types.resolve.interfaces[iface].types;
+					if iface_types.values().any(|t| matches!(types.resolve.types[*t].kind, TypeDefKind::Resource)) {
+						return Err(Error::Unsupported(format!("{name}: import {wanted} (resources from the host)")));
+					}
 					let obj = Object::new();
 					for (fname, func) in &types.resolve.interfaces[iface].functions {
 						let f = funcs.get(fname).cloned().ok_or_else(|| Error::UnresolvedImport {
@@ -190,7 +203,7 @@ impl Runtime {
 					if !deps.contains(&pid) {
 						deps.push(pid);
 					}
-					guard_interface(&iface_obj, &provider.state).into()
+					link_interface(&iface_obj, &provider.state, &state).into()
 				}
 			};
 			set(&imports, key, &value);
@@ -201,7 +214,7 @@ impl Runtime {
 			.iter()
 			.find(|(n, _)| n.ends_with(".js"))
 			.ok_or_else(|| Error::Invalid(format!("{name}: transpiling produced no JavaScript")))?;
-		let source = String::from_utf8_lossy(&js.1);
+		let source = crate::jsfix::fix_loop_closures(&String::from_utf8_lossy(&js.1));
 		let module = import_source(&source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
 		// Core modules, rewritten to enforce the fuel and memory limits (see limits.rs).
 		let limits = Limits { fuel: config.fuel, max_memory: config.max_memory };
@@ -210,16 +223,13 @@ impl Runtime {
 			let b = limits::apply(b, limits).map_err(|e| Error::Invalid(format!("{name}: {n}: {e}")))?;
 			files.set(&JsValue::from_str(n), &Uint8Array::from(b.as_slice()));
 		}
-		let state = Object::new();
-		set(&state, "busy", &JsValue::FALSE);
-		set(&state, "name", &JsValue::from_str(name));
-		set(&state, "fuelGlobals", &Array::new());
-		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
-		set(&state, "fuel", &fuel);
 		self.pending.borrow_mut().take();
 		let instance = instantiate(&module, &files, &imports, &state).await.map_err(|e| self.error(name, &e))?;
 
-		let exports = types.export_interfaces().map(|(n, _)| n).collect();
+		let exports: Vec<InterfaceName> = types.export_interfaces().map(|(n, _)| n).collect();
+		for e in &exports {
+			register_classes(&get(&instance, &e.to_string()), &state);
+		}
 		let id = ComponentId(self.next_id);
 		self.next_id += 1;
 		self.components.insert(
@@ -303,8 +313,11 @@ impl Runtime {
 		}
 	}
 
+	/// Unloads `id`, first dropping (in their owners) the resources it still holds.
 	pub fn unload(&mut self, id: ComponentId) -> Result<(), Error> {
-		self.components.remove(&id).map(drop).ok_or(Error::NoSuchComponent(id))
+		let c = self.components.remove(&id).ok_or(Error::NoSuchComponent(id))?;
+		dispose_owned(&c.state);
+		Ok(())
 	}
 
 	pub fn dependents(&self, id: ComponentId) -> Result<Vec<ComponentId>, Error> {

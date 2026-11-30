@@ -146,16 +146,143 @@ export function variadic(f) {
 	return (...args) => f(args);
 }
 
+// ---- Linking components, resources included ----
+//
+// Each component has a `state`: { name, busy, fuel, fuelGlobals, wrappers, owned }.
+// A consumer never sees a provider's objects directly: interfaces are linked through
+// `linkInterface`, which guards and refuels every call into the provider and translates
+// values both ways. A resource object `R` (an instance of the class exported by its owner)
+// reaches any other component as a wrapper `W`, an instance of that component's link class
+// for R's class; `REAL` maps wrappers back. Wrappers keep jco's per-component handle tables
+// apart, and let a component's resources be dropped when it is unloaded.
+
+const symbolDispose = Symbol.dispose || Symbol.for("dispose");
+/** Wrapper -> the resource object it stands for. */
+const REAL = new WeakMap();
+/** Exported resource class -> the state of the component that owns it. */
+const CLASS_OWNER = new WeakMap();
+
+export function newState(name, fuel) {
+	return { name, busy: false, fuel, fuelGlobals: [], wrappers: new Map(), owned: new Set(), prune: 64 };
+}
+
+/** Records the resource classes `state`'s component exports (keys starting upper-case). */
+export function registerClasses(iface, state) {
+	for (const [key, value] of Object.entries(iface ?? {})) {
+		if (typeof value === "function" && /^[A-Z]/.test(key)) CLASS_OWNER.set(value, state);
+	}
+}
+
+function isPlainObject(v) {
+	const proto = Object.getPrototypeOf(v);
+	return proto === Object.prototype || proto === null;
+}
+
 /**
- * Wraps a provider's interface object so a call that re-enters a busy component fails.
- * `state.busy` is shared with direct calls from Rust (see `callGuarded`).
+ * Expresses `v` for component `target`: wrappers are unwrapped, then resources owned by
+ * `target` stay as they are and others are wrapped in `target`'s link class. Wrappers made
+ * for results (`track`) are recorded so they can be dropped when `target` is unloaded.
  */
-export function guardInterface(iface, state) {
+function express(v, target, track) {
+	if (v === null || typeof v !== "object") return v;
+	const real = REAL.get(v);
+	if (real !== undefined) v = real;
+	const cls = v.constructor;
+	if (typeof cls === "function" && CLASS_OWNER.has(cls)) {
+		if (CLASS_OWNER.get(cls) === target) return v;
+		const link = target.wrappers.get(cls);
+		if (!link) return v; // jco rejects it with a type error
+		const w = Object.create(link.prototype);
+		REAL.set(w, v);
+		if (track) {
+			target.owned.add(new WeakRef(w));
+			if (target.owned.size > target.prune) {
+				for (const r of target.owned) if (r.deref() === undefined) target.owned.delete(r);
+				target.prune = target.owned.size * 2 + 64;
+			}
+		}
+		return w;
+	}
+	if (Array.isArray(v)) return v.map((x) => express(x, target, track));
+	if (ArrayBuffer.isView(v)) return v;
+	if (isPlainObject(v)) {
+		const out = {};
+		for (const [k, x] of Object.entries(v)) out[k] = express(x, target, track);
+		return out;
+	}
+	return v;
+}
+
+/** Calls `f` (with `self` as `this`) in provider `p` on behalf of consumer `c`. */
+function through(p, c, f, self, args) {
+	const a = args.map((x) => express(x, p, false));
+	let r;
+	try {
+		r = callGuarded(p, (...xs) => Reflect.apply(f, self, xs), a);
+	} catch (e) {
+		if (e && typeof e === "object" && Object.prototype.hasOwnProperty.call(e, "payload")) {
+			const err = new Error(e.message);
+			err.payload = express(e.payload, c, true);
+			throw err;
+		}
+		throw e;
+	}
+	return express(r, c, true);
+}
+
+/** Consumer `c`'s stand-in for provider `p`'s resource class `K`. */
+function linkClass(K, p, c) {
+	const L = function (...args) {
+		return through(p, c, (...a) => Reflect.construct(K, a), undefined, args);
+	};
+	for (const name of Reflect.ownKeys(K.prototype)) {
+		const m = K.prototype[name];
+		if (name === "constructor" || typeof m !== "function") continue;
+		L.prototype[name] = function (...args) {
+			return through(p, c, m, REAL.get(this) ?? this, args);
+		};
+	}
+	for (const name of Reflect.ownKeys(K)) {
+		const m = K[name];
+		if (["length", "name", "prototype"].includes(name) || typeof m !== "function") continue;
+		L[name] = (...args) => through(p, c, m, K, args);
+	}
+	L.prototype[symbolDispose] = function () {
+		const real = REAL.get(this);
+		if (real && typeof real[symbolDispose] === "function") callGuarded(p, () => real[symbolDispose](), []);
+	};
+	return L;
+}
+
+/** Links provider `p`'s exported interface object `iface` into consumer `c`. */
+export function linkInterface(iface, p, c) {
 	const out = Object.create(null);
-	for (const [name, f] of Object.entries(iface)) {
-		out[name] = typeof f === "function" ? (...args) => callGuarded(state, f, args) : f;
+	for (const [key, value] of Object.entries(iface)) {
+		if (typeof value !== "function") {
+			out[key] = value;
+		} else if (CLASS_OWNER.has(value) || c.wrappers.has(value)) {
+			let link = c.wrappers.get(value);
+			if (!link) {
+				link = linkClass(value, p, c);
+				c.wrappers.set(value, link);
+			}
+			out[key] = link;
+		} else {
+			out[key] = (...args) => through(p, c, value, undefined, args);
+		}
 	}
 	return out;
+}
+
+/** Drops the resources `state`'s component still holds from other components. */
+export function disposeOwned(state) {
+	for (const r of state.owned) {
+		const w = r.deref();
+		try {
+			w?.[symbolDispose]();
+		} catch {}
+	}
+	state.owned.clear();
 }
 
 /** Calls `f(...args)` while marking `state` busy, with its fuel refilled. */

@@ -18,6 +18,8 @@ mod backend;
 mod backend;
 
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
+mod jsfix;
+#[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
 mod limits;
 mod name;
 mod val;

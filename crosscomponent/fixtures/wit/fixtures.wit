@@ -38,3 +38,55 @@ world spin {
 world hog {
   export app;
 }
+
+/// A resource exported by `counter-provider`.
+interface counters {
+  resource counter {
+    constructor(start: u32);
+    increment: func() -> u32;
+    get: func() -> u32;
+    merge: static func(a: borrow<counter>, b: borrow<counter>) -> counter;
+  }
+  /// Counters currently alive in the provider.
+  live: func() -> u32;
+  /// Takes ownership of `c` and returns its value.
+  consume: func(c: counter) -> u32;
+  /// Counters with 1x, 2x and 3x `c`'s value: resources inside other types.
+  split: func(c: borrow<counter>) -> tuple<list<counter>, option<counter>>;
+}
+
+/// Exported by `counter-user`.
+interface holder {
+  /// Creates `n` counters and keeps them.
+  hold: func(n: u32);
+}
+
+world counter-provider {
+  export counters;
+}
+
+world counter-user {
+  import counters;
+  export app;
+  export holder;
+}
+
+/// Exported by `counter-relay`: passes along `counter`s it doesn't own.
+interface relay {
+  use counters.{counter};
+  make: func(start: u32) -> counter;
+  bump: func(c: borrow<counter>) -> u32;
+  /// Takes ownership of `cs` and returns the sum of their values.
+  total: func(cs: list<counter>) -> u32;
+}
+
+world counter-relay {
+  import counters;
+  export relay;
+}
+
+world relay-user {
+  import counters;
+  import relay;
+  export app;
+}

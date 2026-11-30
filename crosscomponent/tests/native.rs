@@ -43,14 +43,16 @@ scenario_tests!(
 	host_errors_propagate,
 	wrong_argument_types,
 	fuel_stops_runaway_guest,
-	memory_limit
+	memory_limit,
+	resources_between_components,
+	resources_through_a_relay
 );
 
 /// Keeps `run_all` (used by the browser tests) compiling and in sync.
 #[test]
 fn run_all_matches() {
 	let results = block_on(scenarios::run_all(fixtures()));
-	assert_eq!(results.len(), 8);
+	assert_eq!(results.len(), 10);
 	for (name, r) in results {
 		assert!(r.is_ok(), "{name}: {r:?}");
 	}

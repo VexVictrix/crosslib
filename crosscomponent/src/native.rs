@@ -1,15 +1,23 @@
 //! Native backend: wasmtime, one `Store` per component so components can be unloaded one
 //! at a time. Calls between components go through host functions that forward the values
 //! from one store to the other.
+//!
+//! Resources can't cross stores, so a component that imports another's resource type gets
+//! a *proxy* type instead (`ResourceType::host_dynamic(key)`). Its handles index the
+//! store's proxy table, whose entries hold the owner component's `ResourceAny`. Values are
+//! translated on every cross-component call (see `Mover`).
 
 use crate::{ComponentId, Config, Error, HostFn, InterfaceName, Output, Val};
 use std::{
-	collections::BTreeMap,
+	collections::{BTreeMap, HashMap},
 	sync::{Arc, Mutex, TryLockError},
 };
 use wasmtime::{
-	Engine, Store, StoreLimits, StoreLimitsBuilder, Trap,
-	component::{Component, Func, Instance, Linker, Val as WVal, types::ComponentItem},
+	AsContextMut, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap,
+	component::{
+		Component, Func, Instance, Linker, ResourceAny, ResourceDynamic, ResourceType, Val as WVal,
+		types::ComponentItem,
+	},
 };
 use wasmtime_wasi::{I32Exit, ResourceTable, WasiCtx, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe};
 
@@ -20,6 +28,142 @@ struct Host {
 	wasi: WasiCtx,
 	table: ResourceTable,
 	limits: StoreLimits,
+	/// Proxy handle rep -> the resource it stands for.
+	proxies: HashMap<u32, Handle>,
+	next_rep: u32,
+}
+
+impl Host {
+	fn insert_proxy(&mut self, h: Handle) -> u32 {
+		self.next_rep = self.next_rep.wrapping_add(1);
+		while self.proxies.contains_key(&self.next_rep) {
+			self.next_rep = self.next_rep.wrapping_add(1);
+		}
+		self.proxies.insert(self.next_rep, h);
+		self.next_rep
+	}
+}
+
+/// A resource owned by component `owner`: `resource` belongs to the owner's store.
+#[derive(Clone)]
+struct Handle {
+	owner: ComponentId,
+	slot: SharedSlot,
+	name: String,
+	resource: ResourceAny,
+	key: u32,
+}
+
+/// Drops `h` in its owner, running the owner's destructor.
+fn drop_handle(h: Handle) -> Result<(), Error> {
+	let mut s = lock(&h.slot, &h.name)?;
+	s.enter()?;
+	h.resource.resource_drop(&mut s.store).map_err(|e| guest_error(&h.name, e))
+}
+
+/// The resource types shared between components. A type's index is the `key` of its proxy
+/// type, `ResourceType::host_dynamic(key)`.
+#[derive(Clone, Default)]
+struct Keys(Arc<Mutex<Vec<ResourceType>>>);
+
+impl Keys {
+	/// The key, if `ty` is a proxy type.
+	fn proxy_key(&self, ty: ResourceType) -> Option<u32> {
+		let n = self.0.lock().unwrap().len() as u32;
+		(0..n).find(|&k| ResourceType::host_dynamic(k) == ty)
+	}
+
+	/// The key for a resource type: its own if it's a proxy, else a new or existing one.
+	fn key_for(&self, ty: ResourceType) -> u32 {
+		if let Some(k) = self.proxy_key(ty) {
+			return k;
+		}
+		let mut types = self.0.lock().unwrap();
+		match types.iter().position(|t| *t == ty) {
+			Some(i) => i as u32,
+			None => {
+				types.push(ty);
+				types.len() as u32 - 1
+			}
+		}
+	}
+}
+
+/// Moves values from one component's store to another's, translating resource handles:
+/// a handle ends up as the owner's own `ResourceAny` in the owner's store, and as a proxy
+/// everywhere else. `own` handles move (the proxy entry is taken); `borrow`s are lent,
+/// through temporary proxies (`temps`) that the caller removes after the call.
+struct Mover<'a, F, T> {
+	from: F,
+	/// Set when `from`'s own resources may be moved (results of the owner's functions).
+	from_owner: Option<(ComponentId, &'a SharedSlot, &'a str)>,
+	to: T,
+	to_id: ComponentId,
+	keys: &'a Keys,
+	temps: Vec<u32>,
+}
+
+impl<F: AsContextMut<Data = Host>, T: AsContextMut<Data = Host>> Mover<'_, F, T> {
+	fn vals(&mut self, xs: Vec<WVal>) -> Result<Vec<WVal>, Error> {
+		xs.into_iter().map(|x| self.val(x)).collect()
+	}
+
+	fn opt(&mut self, x: Option<Box<WVal>>) -> Result<Option<Box<WVal>>, Error> {
+		x.map(|x| self.val(*x).map(Box::new)).transpose()
+	}
+
+	fn val(&mut self, v: WVal) -> Result<WVal, Error> {
+		Ok(match v {
+			WVal::Resource(r) => WVal::Resource(self.resource(r)?),
+			WVal::List(xs) => WVal::List(self.vals(xs)?),
+			WVal::FixedLengthList(xs) => WVal::FixedLengthList(self.vals(xs)?),
+			WVal::Tuple(xs) => WVal::Tuple(self.vals(xs)?),
+			WVal::Record(fs) => {
+				WVal::Record(fs.into_iter().map(|(n, v)| Ok((n, self.val(v)?))).collect::<Result<_, Error>>()?)
+			}
+			WVal::Map(kv) => {
+				WVal::Map(kv.into_iter().map(|(k, v)| Ok((self.val(k)?, self.val(v)?))).collect::<Result<_, Error>>()?)
+			}
+			WVal::Variant(n, p) => WVal::Variant(n, self.opt(p)?),
+			WVal::Option(p) => WVal::Option(self.opt(p)?),
+			WVal::Result(Ok(p)) => WVal::Result(Ok(self.opt(p)?)),
+			WVal::Result(Err(p)) => WVal::Result(Err(self.opt(p)?)),
+			WVal::Future(_) | WVal::Stream(_) | WVal::ErrorContext(_) => {
+				return Err(Error::Unsupported("futures and streams across components".into()));
+			}
+			other => other,
+		})
+	}
+
+	fn resource(&mut self, r: ResourceAny) -> Result<ResourceAny, Error> {
+		let ty = r.ty();
+		let (handle, owned) = if let Some(key) = self.keys.proxy_key(ty) {
+			let d = ResourceDynamic::try_from_resource_any(r, &mut self.from).map_err(|e| Error::Trap(e.to_string()))?;
+			let mut from = self.from.as_context_mut();
+			let proxies = &mut from.data_mut().proxies;
+			let h = if d.owned() { proxies.remove(&d.rep()) } else { proxies.get(&d.rep()).cloned() };
+			let h = h.filter(|h| h.key == key).ok_or_else(|| Error::Trap(format!("unknown resource handle {}", d.rep())))?;
+			(h, d.owned())
+		} else {
+			let (owner, slot, name) = self.from_owner.ok_or_else(|| {
+				Error::Unsupported("passing a component's own resources to a component it imports".into())
+			})?;
+			let key = self.keys.key_for(ty);
+			(Handle { owner, slot: slot.clone(), name: name.to_string(), resource: r, key }, r.owned())
+		};
+		if handle.owner == self.to_id {
+			return Ok(handle.resource);
+		}
+		let key = handle.key;
+		let rep = self.to.as_context_mut().data_mut().insert_proxy(handle);
+		let d = if owned {
+			ResourceDynamic::new_own(rep, key)
+		} else {
+			self.temps.push(rep);
+			ResourceDynamic::new_borrow(rep, key)
+		};
+		d.try_into_resource_any(&mut self.to).map_err(|e| Error::Trap(e.to_string()))
+	}
 }
 
 impl WasiView for Host {
@@ -74,6 +218,7 @@ pub struct Runtime {
 	config: Config,
 	components: BTreeMap<ComponentId, Loaded>,
 	next_id: u64,
+	keys: Keys,
 }
 
 impl Runtime {
@@ -81,7 +226,7 @@ impl Runtime {
 		let mut c = wasmtime::Config::new();
 		c.consume_fuel(true);
 		let engine = Engine::new(&c).map_err(|e| Error::Invalid(e.to_string()))?;
-		Ok(Self { engine, config, components: BTreeMap::new(), next_id: 0 })
+		Ok(Self { engine, config, components: BTreeMap::new(), next_id: 0, keys: Keys::default() })
 	}
 
 	pub fn config(&self) -> &Config {
@@ -95,6 +240,7 @@ impl Runtime {
 		config: Config,
 		host: &BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
 	) -> Result<ComponentId, Error> {
+		let id = ComponentId(self.next_id);
 		let component = Component::new(&self.engine, bytes).map_err(|e| Error::Invalid(format!("{name}: {e}")))?;
 		let ty = component.component_type();
 
@@ -144,29 +290,31 @@ impl Runtime {
 			let iface_idx =
 				slot.instance.get_export_index(&mut slot.store, None, &export_name).ok_or_else(unresolved)?;
 			for (fname, export) in inst.exports(&self.engine) {
+				let missing = || Error::UnresolvedImport { component: name.to_string(), import: format!("{import}#{fname}") };
+				let index = slot.instance.get_export_index(&mut slot.store, Some(&iface_idx), fname).ok_or_else(missing)?;
 				match export.ty {
 					ComponentItem::ComponentFunc(_) => {}
-					ComponentItem::Type(_) => continue,
-					_ => {
-						return Err(Error::Unsupported(format!(
-							"{name}: {import}#{fname} (resources across components)"
-						)));
+					ComponentItem::Resource(_) => {
+						// The provider's resource type (a proxy type, if it is a third component's).
+						let rt = slot.instance.get_resource(&mut slot.store, index).ok_or_else(missing)?;
+						li.resource(fname, ResourceType::host_dynamic(self.keys.key_for(rt)), |mut store, rep| {
+							if let Some(h) = store.data_mut().proxies.remove(&rep) {
+								drop_handle(h).map_err(wasmtime::Error::new)?;
+							}
+							Ok(())
+						})
+						.map_err(|e| Error::Invalid(e.to_string()))?;
+						continue;
 					}
+					ComponentItem::Type(_) => continue,
+					_ => return Err(Error::Unsupported(format!("{name}: import {import}#{fname}"))),
 				}
-				let func = slot
-					.instance
-					.get_export_index(&mut slot.store, Some(&iface_idx), fname)
-					.and_then(|i| slot.instance.get_func(&mut slot.store, i))
-					.ok_or_else(|| Error::UnresolvedImport {
-						component: name.to_string(),
-						import: format!("{import}#{fname}"),
-					})?;
+				let func = slot.instance.get_func(&mut slot.store, index).ok_or_else(missing)?;
 				let target = provider.slot.clone();
 				let pname = provider.name.clone();
-				li.func_new(fname, move |_store, _ty, args, results| {
-					lock(&target, &pname)
-						.and_then(|mut s| s.call(func, args, results))
-						.map_err(wasmtime::Error::new)
+				let keys = self.keys.clone();
+				li.func_new(fname, move |mut store, _ty, args, results| {
+					forward(&mut store, id, &target, pid, &pname, &keys, func, args, results).map_err(wasmtime::Error::new)
 				})
 				.map_err(|e| Error::Invalid(e.to_string()))?;
 			}
@@ -188,7 +336,13 @@ impl Runtime {
 		if let Some(max) = config.max_memory {
 			limits = limits.memory_size(max);
 		}
-		let host = Host { wasi: wasi.build(), table: ResourceTable::new(), limits: limits.build() };
+		let host = Host {
+			wasi: wasi.build(),
+			table: ResourceTable::new(),
+			limits: limits.build(),
+			proxies: HashMap::new(),
+			next_rep: 0,
+		};
 		let mut store = Store::new(&self.engine, host);
 		store.limiter(|h| &mut h.limits);
 		store.set_fuel(config.fuel.unwrap_or(u64::MAX)).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -200,7 +354,6 @@ impl Runtime {
 			.map(|(n, _)| InterfaceName::parse(n))
 			.collect::<Result<_, _>>()?;
 
-		let id = ComponentId(self.next_id);
 		self.next_id += 1;
 		let slot = Arc::new(Mutex::new(Slot { name: name.to_string(), store, instance, fuel: config.fuel }));
 		self.components.insert(id, Loaded { name: name.to_string(), slot, exports, deps, stdout, stderr });
@@ -237,8 +390,15 @@ impl Runtime {
 		results.iter().map(from_wasmtime).collect()
 	}
 
+	/// Unloads `id`, first dropping (in their owners) the resources it still holds.
 	pub fn unload(&mut self, id: ComponentId) -> Result<(), Error> {
-		self.components.remove(&id).map(drop).ok_or(Error::NoSuchComponent(id))
+		let c = self.components.remove(&id).ok_or(Error::NoSuchComponent(id))?;
+		let held: Vec<Handle> = lock(&c.slot, &c.name)?.store.data_mut().proxies.drain().map(|(_, h)| h).collect();
+		for h in held {
+			// The owner may trap in its destructor; the component is gone either way.
+			let _ = drop_handle(h);
+		}
+		Ok(())
 	}
 
 	pub fn dependents(&self, id: ComponentId) -> Result<Vec<ComponentId>, Error> {
@@ -267,6 +427,45 @@ impl Runtime {
 	fn get(&self, id: ComponentId) -> Result<&Loaded, Error> {
 		self.components.get(&id).ok_or(Error::NoSuchComponent(id))
 	}
+}
+
+/// Calls `func` of component `pid` on behalf of component `cid` (whose store is `store`),
+/// moving the arguments and results between the two stores.
+#[allow(clippy::too_many_arguments)]
+fn forward(
+	store: &mut wasmtime::StoreContextMut<'_, Host>,
+	cid: ComponentId,
+	target: &SharedSlot,
+	pid: ComponentId,
+	pname: &str,
+	keys: &Keys,
+	func: Func,
+	args: &[WVal],
+	results: &mut [WVal],
+) -> Result<(), Error> {
+	let mut guard = lock(target, pname)?;
+	let slot = &mut *guard;
+	let mut m = Mover { from: &mut *store, from_owner: None, to: &mut slot.store, to_id: pid, keys, temps: Vec::new() };
+	let args = args.iter().cloned().map(|v| m.val(v)).collect::<Result<Vec<_>, _>>();
+	let temps = std::mem::take(&mut m.temps);
+	let mut out = vec![WVal::Bool(false); results.len()];
+	let call = args.and_then(|args| slot.call(func, &args, &mut out));
+	for rep in temps {
+		slot.store.data_mut().proxies.remove(&rep);
+	}
+	call?;
+	let mut m = Mover {
+		from: &mut slot.store,
+		from_owner: Some((pid, target, pname)),
+		to: &mut *store,
+		to_id: cid,
+		keys,
+		temps: Vec::new(),
+	};
+	for (r, v) in results.iter_mut().zip(out) {
+		*r = m.val(v)?;
+	}
+	Ok(())
 }
 
 fn output(wasi: &mut wasmtime_wasi::WasiCtxBuilder, out: Output, stderr: bool) -> Option<MemoryOutputPipe> {
