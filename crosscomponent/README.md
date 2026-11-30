@@ -37,13 +37,13 @@ Or generate typed bindings from the WIT and skip `Val` entirely:
 
 ```rust
 crosscomponent::bindgen!({ path: "wit", world: "mod" });
-use game::api::{world, plugin};
+use game::api::{entities, plugin};
 
-impl world::Host for MyGame {                       // the interfaces you provide
-	fn entity_new(&self, name: String) -> Result<world::Entity, String> { ... }
-	fn entity_drop(&self, e: world::Entity) { ... }   // a component dropped its handle
+impl entities::Host for MyGame {                     // the interfaces you provide
+	fn entity_new(&self, name: String) -> Result<entities::Entity, String> { ... }
+	fn entity_drop(&self, e: entities::Entity) { ... }// a component dropped its handle
 }
-world::add_to_runtime(&mut rt, Arc::new(my_game))?;
+entities::add_to_runtime(&mut rt, Arc::new(my_game))?;
 
 let id = rt.load("mod", &mod_bytes).await?;
 plugin::Exports::from(id).on_tick(&mut rt, 0.016).await?;  // the interfaces it exports
