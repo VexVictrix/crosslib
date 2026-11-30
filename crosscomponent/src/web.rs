@@ -12,7 +12,7 @@ use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use js_component_bindgen::{InstantiationMode, TranspileConfig, TranspileOpts, transpile_with_config};
 use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
 use std::{
-	cell::RefCell,
+	cell::{Cell, RefCell},
 	collections::{BTreeMap, HashMap, VecDeque},
 	rc::Rc,
 };
@@ -72,6 +72,10 @@ extern "C" {
 	fn express_for(obj: &JsValue, state: &Object, owned: bool) -> JsValue;
 	#[wasm_bindgen(js_name = disposeHeld)]
 	fn dispose_held(obj: &JsValue);
+	#[wasm_bindgen(js_name = cacheGet)]
+	async fn cache_get(key: &str) -> JsValue;
+	#[wasm_bindgen(js_name = cachePut)]
+	async fn cache_put(key: &str, source: &str, imports: &Array, core: &Array);
 	#[wasm_bindgen(catch)]
 	fn invoke(state: &Object, f: &JsValue, this: &JsValue, construct: bool, args: &Array) -> Result<JsValue, JsValue>;
 }
@@ -115,10 +119,37 @@ thread_local! {
 	/// Base URL of jco's component-model runtime, if generated code imports it.
 	static JCO_RUNTIME_URL: RefCell<Option<String>> = const { RefCell::new(None) };
 	/// Recently transpiled components, newest last (see `transpiled`).
-	static TRANSPILED: RefCell<VecDeque<(u64, Rc<Transpiled>)>> = const { RefCell::new(VecDeque::new()) };
+	static TRANSPILED: RefCell<VecDeque<(String, Rc<Transpiled>)>> = const { RefCell::new(VecDeque::new()) };
+	/// Whether transpiled components are also kept in IndexedDB.
+	static PERSISTENT: Cell<bool> = const { Cell::new(true) };
+	/// Loads served from memory, from IndexedDB, and by transpiling.
+	static STATS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
 	static SHIM_URL: RefCell<String> = RefCell::new(DEFAULT_SHIM_URL.to_string());
 	static SHIMS: RefCell<HashMap<String, JsValue>> = RefCell::new(HashMap::new());
 }
+
+pub fn set_persistent_cache(enabled: bool) {
+	PERSISTENT.with(|p| p.set(enabled));
+}
+
+pub fn transpile_stats() -> [u32; 3] {
+	STATS.with(Cell::get)
+}
+
+pub fn clear_memory_cache() {
+	TRANSPILED.with(|c| c.borrow_mut().clear());
+}
+
+fn count(which: usize) {
+	STATS.with(|s| {
+		let mut v = s.get();
+		v[which] += 1;
+		s.set(v);
+	});
+}
+
+/// Bump when the transpile options or `jsfix` change, so stale IndexedDB entries are ignored.
+const CACHE_FORMAT: u32 = 1;
 
 pub fn set_jco_runtime_url(url: Option<&str>) {
 	JCO_RUNTIME_URL.with(|u| *u.borrow_mut() = url.map(str::to_string));
@@ -138,19 +169,51 @@ struct Transpiled {
 }
 
 /// Transpiles `bytes` and imports the generated JS, or reuses an earlier result for the
-/// same bytes and runtime URL.
+/// same bytes and runtime URL: from memory, or from IndexedDB in an earlier page visit.
 async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let runtime = JCO_RUNTIME_URL.with(|u| u.borrow().clone());
-	let key = {
-		use std::hash::{Hash, Hasher};
-		let mut h = std::collections::hash_map::DefaultHasher::new();
-		(bytes, &runtime).hash(&mut h);
-		h.finish()
-	};
+	let key = format!(
+		"{CACHE_FORMAT}:{}:{}:{}",
+		env!("CARGO_PKG_VERSION"),
+		crate::sha256_hex(bytes),
+		runtime.as_deref().unwrap_or("")
+	);
 	if let Some(t) = TRANSPILED.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
+		count(0);
 		return Ok(t);
 	}
+	let persistent = PERSISTENT.with(Cell::get);
+	let stored = if persistent { from_record(&cache_get(&key).await) } else { None };
+	let (source, imports, core, from_disk) = match stored {
+		Some((source, imports, core)) => (source, imports, core, true),
+		None => {
+			let (source, imports, core) = transpile_now(name, bytes, runtime)?;
+			(source, imports, core, false)
+		}
+	};
+	let module = import_source(&source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
+	if persistent && !from_disk {
+		let core_js: Array = core.iter().map(|(n, b)| Array::of2(&n.into(), &Uint8Array::from(b.as_slice()))).collect();
+		let imports_js: Array = imports.iter().map(|i| JsValue::from_str(i)).collect();
+		cache_put(&key, &source, &imports_js, &core_js).await;
+	}
+	count(if from_disk { 1 } else { 2 });
+	let t = Rc::new(Transpiled { module, imports, core });
+	TRANSPILED.with(|c| {
+		let mut c = c.borrow_mut();
+		if c.len() == TRANSPILED_CACHE {
+			c.pop_front();
+		}
+		c.push_back((key, t.clone()));
+	});
+	Ok(t)
+}
 
+type Parts = (String, Vec<String>, Vec<(String, Vec<u8>)>);
+
+/// Transpiles `bytes`: the generated JS (fixed up, see `jsfix`), its import keys, and the
+/// core modules.
+fn transpile_now(name: &str, bytes: &[u8], runtime: Option<String>) -> Result<Parts, Error> {
 	let opts = TranspileOpts {
 		name: "guest".into(),
 		instantiation_mode: Some(InstantiationMode::Async),
@@ -172,17 +235,28 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 		.find(|(n, _)| n.ends_with(".js"))
 		.ok_or_else(|| Error::Invalid(format!("{name}: transpiling produced no JavaScript")))?;
 	let source = crate::jsfix::fix_loop_closures(&String::from_utf8_lossy(&js.1));
-	let module = import_source(&source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
 	let core = out.files.into_iter().filter(|(n, _)| n.ends_with(".wasm")).collect();
-	let t = Rc::new(Transpiled { module, imports: out.imports, core });
-	TRANSPILED.with(|c| {
-		let mut c = c.borrow_mut();
-		if c.len() == TRANSPILED_CACHE {
-			c.pop_front();
-		}
-		c.push_back((key, t.clone()));
-	});
-	Ok(t)
+	Ok((source, out.imports, core))
+}
+
+/// A record from IndexedDB, or `None` if there is none or it doesn't have the right shape.
+fn from_record(record: &JsValue) -> Option<Parts> {
+	if record.is_null() || record.is_undefined() {
+		return None;
+	}
+	let source = get(record, "source").as_string()?;
+	let imports = get(record, "imports").dyn_into::<Array>().ok()?.iter().map(|i| i.as_string()).collect::<Option<_>>()?;
+	let core = get(record, "core")
+		.dyn_into::<Array>()
+		.ok()?
+		.iter()
+		.map(|pair| {
+			let name = Reflect::get_u32(&pair, 0).ok()?.as_string()?;
+			let bytes = Reflect::get_u32(&pair, 1).ok()?.dyn_into::<Uint8Array>().ok()?.to_vec();
+			Some((name, bytes))
+		})
+		.collect::<Option<_>>()?;
+	Some((source, imports, core))
 }
 
 pub fn set_wasi_shim_url(url: &str) {

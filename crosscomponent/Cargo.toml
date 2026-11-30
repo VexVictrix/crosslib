@@ -12,6 +12,8 @@ default = ["bindgen"]
 bindgen = ["dep:crosscomponent-macro"]
 
 [dependencies]
+# Cache keys: the SHA-256 of a component's bytes (components are untrusted).
+sha2 = "0.10"
 crosscomponent-macro = { path = "macro", optional = true }
 # Rewriting core modules to enforce limits on engines without them (browsers).
 wasm-encoder = { version = "0.263", default-features = false, features = ["std", "wasmparser"] }

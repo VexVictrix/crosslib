@@ -49,6 +49,38 @@ pub fn set_jco_runtime_url(url: Option<String>) {
 	crosscomponent::set_jco_runtime_url(url.as_deref());
 }
 
+/// Browser only: a component loaded earlier comes back from IndexedDB once the in-memory
+/// cache is gone (as in a new page visit), and is transpiled again when the persistent
+/// cache is off.
+async fn persistent_transpile_cache(f: &scenarios::Fixtures) -> Result<(), String> {
+	use crosscomponent::{Config, Runtime, __clear_memory_cache as clear, __transpile_stats as stats};
+	async fn load(f: &scenarios::Fixtures) -> Result<(), String> {
+		let mut rt = Runtime::new(Config::default()).unwrap();
+		rt.host_func("test:fixtures/log", "log", |_| Ok(vec![])).unwrap();
+		let id = rt.load("provider", &f["provider"]).await.map_err(|e| e.to_string())?;
+		let out = rt.call(id, "test:fixtures/math", "add", &[Val::U32(2), Val::U32(3)]).await.map_err(|e| e.to_string())?;
+		if out == [Val::U32(5)] { Ok(()) } else { Err(format!("add {out:?}")) }
+	}
+	load(f).await?; // in IndexedDB from here on, whichever way it was loaded
+	clear();
+	let [_, disk, fresh] = stats();
+	load(f).await?;
+	let [_, disk2, fresh2] = stats();
+	if (disk2, fresh2) != (disk + 1, fresh) {
+		return Err(format!("expected a load from IndexedDB: {:?} -> {:?}", (disk, fresh), (disk2, fresh2)));
+	}
+	crosscomponent::set_persistent_cache(false);
+	clear();
+	let result = load(f).await;
+	crosscomponent::set_persistent_cache(true);
+	result?;
+	let [_, disk3, fresh3] = stats();
+	if (disk3, fresh3) != (disk2, fresh2 + 1) {
+		return Err(format!("expected a transpile with the cache off: {:?} -> {:?}", (disk2, fresh2), (disk3, fresh3)));
+	}
+	Ok(())
+}
+
 /// Times loading the provider fixture (first load, then the average of 9 more) and calls
 /// into it (average of 2000 `add`s and 2000 `greet`s).
 #[wasm_bindgen]
@@ -98,6 +130,7 @@ pub async fn run_tests(fixtures_url: String, shim_url: String) -> String {
 	let mut report = String::new();
 	let mut results = scenarios::run_all(&fixtures).await;
 	results.push(("host_resources_collected", host_resources_collected(&fixtures).await));
+	results.push(("persistent_transpile_cache", persistent_transpile_cache(&fixtures).await));
 	for (name, result) in results {
 		match result {
 			Ok(()) => report += &format!("ok {name}\n"),

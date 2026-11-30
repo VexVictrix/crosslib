@@ -301,6 +301,40 @@ pub fn set_wasi_shim_url(url: &str) {
 	let _ = url;
 }
 
+/// Browser only: whether transpiled components are also kept in IndexedDB (on by default),
+/// so a later page visit loading the same component skips transpiling. Entries are keyed
+/// by the component's SHA-256 and this crate's version; the 64 most recently used are
+/// kept. If IndexedDB is unavailable, components are simply transpiled. Does nothing
+/// natively.
+pub fn set_persistent_cache(enabled: bool) {
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	backend::set_persistent_cache(enabled);
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	let _ = enabled;
+}
+
+/// For tests: browser loads served `[from memory, from IndexedDB, by transpiling]`.
+#[doc(hidden)]
+pub fn __transpile_stats() -> [u32; 3] {
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	return backend::transpile_stats();
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	[0; 3]
+}
+
+/// For tests: forgets the browser's in-memory transpile cache (IndexedDB is kept).
+#[doc(hidden)]
+pub fn __clear_memory_cache() {
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	backend::clear_memory_cache();
+}
+
+/// Hex SHA-256 of `bytes`: the cache key of a component.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+	use sha2::Digest;
+	sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Browser only: makes generated bindings import jco's component-model runtime from `url`
 /// instead of carrying their own copy, so every component on the page shares one. `url` is
 /// the absolute URL of the `dist/` directory of `@bytecodealliance/jco-cm-runtime` (0.0.3,

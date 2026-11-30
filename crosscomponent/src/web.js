@@ -442,3 +442,71 @@ export function disposeHeld(obj) {
 export function invoke(state, f, self, construct, args) {
 	return callGuarded(state, (...a) => (construct ? Reflect.construct(f, a) : Reflect.apply(f, self, a)), args);
 }
+
+// ---- Persistent transpile cache (IndexedDB) ----
+//
+// Records: { source, imports, core: [[name, bytes]...], used } keyed by a string that
+// includes the component's SHA-256. Any failure (no IndexedDB, private mode, quota) reads
+// as a miss and skips the write: the cache can only make loads faster, never fail them.
+
+const DB_NAME = "crosscomponent";
+const STORE = "transpiled";
+const MAX_ENTRIES = 64;
+let db = null;
+
+function request(r) {
+	return new Promise((resolve, reject) => {
+		r.onsuccess = () => resolve(r.result);
+		r.onerror = () => reject(r.error);
+	});
+}
+
+function openDb() {
+	db ??= new Promise((resolve, reject) => {
+		if (typeof indexedDB === "undefined") throw new Error("no IndexedDB");
+		const open = indexedDB.open(DB_NAME, 1);
+		open.onupgradeneeded = () => open.result.createObjectStore(STORE).createIndex("used", "used");
+		open.onsuccess = () => resolve(open.result);
+		open.onerror = () => reject(open.error);
+		open.onblocked = () => reject(new Error("IndexedDB upgrade blocked"));
+	});
+	return db;
+}
+
+/** The record for `key`, or null. Marks it as recently used. */
+export async function cacheGet(key) {
+	try {
+		const store = (await openDb()).transaction(STORE, "readwrite").objectStore(STORE);
+		const record = await request(store.get(key));
+		if (!record) return null;
+		record.used = Date.now();
+		store.put(record, key);
+		return record;
+	} catch {
+		return null;
+	}
+}
+
+/** Stores a record, evicting the least recently used beyond MAX_ENTRIES. */
+export async function cachePut(key, source, imports, core) {
+	try {
+		const tx = (await openDb()).transaction(STORE, "readwrite");
+		const store = tx.objectStore(STORE);
+		store.put({ source, imports, core, used: Date.now() }, key);
+		let extra = (await request(store.count())) - MAX_ENTRIES;
+		if (extra > 0) {
+			const cursor = store.index("used").openCursor();
+			cursor.onsuccess = () => {
+				const c = cursor.result;
+				if (c && extra-- > 0) {
+					c.delete();
+					c.continue();
+				}
+			};
+		}
+		await new Promise((resolve, reject) => {
+			tx.oncomplete = resolve;
+			tx.onerror = tx.onabort = () => reject(tx.error);
+		});
+	} catch {}
+}

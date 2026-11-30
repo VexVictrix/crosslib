@@ -301,7 +301,7 @@ pub struct Runtime {
 	next_id: u64,
 	keys: Keys,
 	/// Recently compiled components by hash of their bytes, newest last.
-	compiled: VecDeque<(u64, Component)>,
+	compiled: VecDeque<(String, Component)>,
 }
 
 /// How many compiled components a runtime keeps.
@@ -505,12 +505,7 @@ impl Runtime {
 
 	/// Compiles `bytes`, or reuses the compiled component for the same bytes.
 	fn compile(&mut self, name: &str, bytes: &[u8]) -> Result<Component, Error> {
-		let key = {
-			use std::hash::{Hash, Hasher};
-			let mut h = std::collections::hash_map::DefaultHasher::new();
-			bytes.hash(&mut h);
-			h.finish()
-		};
+		let key = crate::sha256_hex(bytes);
 		if let Some((_, c)) = self.compiled.iter().find(|(k, _)| *k == key) {
 			return Ok(c.clone());
 		}
