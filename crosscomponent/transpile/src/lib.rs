@@ -58,15 +58,26 @@ pub type Parts = (String, Vec<String>, Vec<(String, Vec<u8>)>);
 /// as separate files, the fast path on, and the generated JS fixed up (see `jsfix`). With
 /// `runtime`, the code imports jco's runtime from that URL instead of bundling it. For
 /// crosscomponent's browser backend.
+///
+/// `async_imports` names imported functions that return promises (`iface#func`, `iface`
+/// being the import's name, or a bare name for a function imported at the top level). With
+/// any, the component is transpiled for JSPI: the guest suspends while such an import's
+/// promise is pending, and *every* export returns a promise. (jco works out which exports
+/// can suspend, but doesn't report it, and a consumer must know before it is transpiled.)
 #[doc(hidden)]
-pub fn transpile(bytes: &[u8], runtime: Option<String>) -> Result<Parts, Error> {
-	use js_component_bindgen::{InstantiationMode, TranspileConfig, TranspileOpts, transpile_with_config};
+pub fn transpile(bytes: &[u8], runtime: Option<String>, async_imports: &[String]) -> Result<Parts, Error> {
+	use js_component_bindgen::{AsyncMode, InstantiationMode, TranspileConfig, TranspileOpts, transpile_with_config};
+	let async_mode = (!async_imports.is_empty()).then(|| AsyncMode::JavaScriptPromiseIntegration {
+		imports: async_imports.to_vec(),
+		exports: vec!["*".into()],
+	});
 	let opts = TranspileOpts {
 		name: "guest".into(),
 		instantiation_mode: Some(InstantiationMode::Async),
 		no_typescript: true,
 		nodejs_compat_disabled: true,
 		base64_cutoff: 0,
+		async_mode,
 		..Default::default()
 	};
 	// The fast path skips per-call task bookkeeping where nothing can observe it.
@@ -108,7 +119,7 @@ pub fn pretranspile(bytes: &[u8]) -> Result<Vec<u8>, Error> {
 	let w = &resolve.worlds[world];
 	let pkg = w.package.ok_or_else(|| Error::Invalid("the component's world has no package".into()))?;
 	let wit = wit_component::encode(&resolve, pkg).map_err(|e| Error::Invalid(format!("encoding its WIT: {e:#}")))?;
-	let (source, imports, core) = transpile(bytes, None)?;
+	let (source, imports, core) = transpile(bytes, None, &[])?;
 
 	let mut out = MAGIC.to_vec();
 	out.extend(VERSION.to_le_bytes());

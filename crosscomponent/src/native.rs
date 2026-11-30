@@ -7,7 +7,8 @@
 //! store's proxy table, whose entries hold the owner component's `ResourceAny`. Values are
 //! translated on every cross-component call (see `Mover`).
 
-use crate::{ComponentId, Config, DropFn, Error, HostDefs, HostFn, InterfaceName, Output, Resource, Val};
+use std::cell::RefCell;
+use crate::{ComponentId, HostFunc, Config, DropFn, Error, HostDefs, InterfaceName, Output, Resource, Val};
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque},
 	sync::{Arc, Mutex, TryLockError},
@@ -588,31 +589,36 @@ impl Runtime {
 		Ok(id)
 	}
 
-	pub async fn call(&mut self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
-		let c = self.get(id)?;
-		let mut guard = lock(&c.slot, &c.name)?;
+	/// Calls into component `id`. Takes the runtime only briefly, not while the guest runs,
+	/// so an async host function can call in again (`Caller`).
+	pub async fn call(rt: &RefCell<Self>, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
+		let (shared, name, exports, keys) = {
+			let rt = rt.try_borrow().map_err(|_| busy())?;
+			let c = rt.get(id)?;
+			(c.slot.clone(), c.name.clone(), c.exports.clone(), rt.keys.clone())
+		};
+		let mut guard = lock(&shared, &name)?;
 		let slot = &mut *guard;
 		let parent = if interface.is_empty() {
 			None
 		} else {
 			let wanted = InterfaceName::parse(interface)?;
-			let export = c
-				.exports
+			let export = exports
 				.iter()
 				.find(|e| wanted.accepts(e))
-				.ok_or_else(|| Error::NoSuchExport(format!("{}: {interface}", c.name)))?;
+				.ok_or_else(|| Error::NoSuchExport(format!("{name}: {interface}")))?;
 			slot.instance.get_export_index(&mut slot.store, None, &export.to_string())
 		};
 		let f = slot
 			.instance
 			.get_export_index(&mut slot.store, parent.as_ref(), func)
 			.and_then(|i| slot.instance.get_func(&mut slot.store, i))
-			.ok_or_else(|| Error::NoSuchExport(format!("{}: {interface}#{func}", c.name)))?;
+			.ok_or_else(|| Error::NoSuchExport(format!("{name}: {interface}#{func}")))?;
 		let ty = f.ty(&slot.store);
 		if ty.params().len() != args.len() {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", ty.params().len(), args.len())));
 		}
-		let mut conv = Conv::new(&self.keys, id, Some((&c.slot, &c.name)));
+		let mut conv = Conv::new(&keys, id, Some((&shared, &name)));
 		let args = args.iter().map(|v| conv.lower(v, &mut slot.store)).collect::<Result<Vec<_>, _>>();
 		let mut results = vec![WVal::Bool(false); ty.results().len()];
 		let called = args.and_then(|args| slot.call(f, &args, &mut results));
@@ -754,9 +760,14 @@ fn output(wasi: &mut wasmtime_wasi::WasiCtxBuilder, out: Output, stderr: bool) -
 	}
 }
 
+/// A nested call (`Caller`) while the runtime is busy loading or unloading.
+fn busy() -> Error {
+	Error::Reentrant("the runtime is busy (loading or unloading)".into())
+}
+
 /// Calls host function `f` for component `id`, whose store is `store`.
 fn call_host(
-	f: &HostFn,
+	f: &HostFunc,
 	store: &mut wasmtime::StoreContextMut<'_, Host>,
 	id: ComponentId,
 	keys: &Keys,
@@ -767,7 +778,13 @@ fn call_host(
 	let mut run = || -> Result<(), Error> {
 		let conv = &mut conv;
 		let args = args.iter().map(|v| conv.lift(v.clone(), &mut *store)).collect::<Result<Vec<_>, _>>()?;
-		let out = f(&args).map_err(Error::Host)?;
+		let out = match f {
+			HostFunc::Sync(f) => f(id, &args).map_err(Error::Host)?,
+			HostFunc::Async(f) => {
+				let deadline = store.data().deadline;
+				block_on_until(f(id, args), deadline).ok_or(Error::Timeout)?.map_err(Error::Host)?
+			}
+		};
 		if out.len() != results.len() {
 			return Err(Error::Type(format!("host function returned {} values, expected {}", out.len(), results.len())));
 		}
@@ -782,6 +799,35 @@ fn call_host(
 		held.0.lock().unwrap_or_else(|p| p.into_inner()).take();
 	}
 	r.map_err(wasmtime::Error::new)
+}
+
+/// Runs `fut` to completion on this thread, or gives up (`None`) at `deadline`.
+fn block_on_until<T>(fut: impl std::future::Future<Output = T>, deadline: Option<Instant>) -> Option<T> {
+	use std::task::{Context, Poll, Wake, Waker};
+	struct Unpark(std::thread::Thread);
+	impl Wake for Unpark {
+		fn wake(self: Arc<Self>) {
+			self.0.unpark();
+		}
+	}
+	let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+	let mut cx = Context::from_waker(&waker);
+	let mut fut = std::pin::pin!(fut);
+	loop {
+		if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+			return Some(v);
+		}
+		match deadline {
+			None => std::thread::park(),
+			Some(d) => {
+				let now = Instant::now();
+				if now >= d {
+					return None;
+				}
+				std::thread::park_timeout(d - now);
+			}
+		}
+	}
 }
 
 /// Maps an error from inside a guest call. Errors raised by our own host functions (and by

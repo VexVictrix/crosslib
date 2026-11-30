@@ -19,6 +19,10 @@ with wasm-bindgen behind a JS API, so the linking rules live in one place.
 ```rust
 Runtime::new(Config) -> Result<Runtime>                   // !Send on every target
 rt.host_func("game:api/world@1.0.0", "spawn", |args: &[Val]| -> Result<Vec<Val>, String>)
+rt.host_func_with_caller(iface, "spawn", |caller: ComponentId, args| ..)  // knows who calls
+rt.host_func_async(iface, "load", |caller, args| async { .. })  // guest waits (JSPI in browsers)
+rt.caller() -> Caller                                     // Copy + Send; caller.call(..).await
+                                                          // calls in while a call is suspended
 rt.host_resource("game:api/world@1.0.0", "entity", |rep| ..) -> ResourceType  // + host_funcs
                                                           // "[constructor]entity", "[method]entity.x", ...
 ResourceType::own(rep) / ::borrow(rep) -> Val             // handles: Val::Resource(Resource)
@@ -30,7 +34,8 @@ rt.load_all(&[(name, &bytes)]).await -> Vec<ComponentId>  // a batch, in depende
 rt.load_all_with(&[(name, &bytes, Config)]).await
 rt.set_provider("ns:pkg/iface", Some("name"))             // choose among exporters
 rt.reload(id, &bytes).await                               // same id; dependents re-linked
-inspect(&bytes) -> ComponentInfo                          // imports/exports, without loading
+inspect(&bytes) -> ComponentInfo                          // imports/exports (+ functions), without loading
+rt.forward_interface(iface, &funcs, |caller, func, args| async { .. })  // provide it elsewhere
 crosscomponent_transpile::pretranspile(&bytes)         // for browsers, ahead of time
 rt.unload(id)                                             // Err(InUse) if others link to it
 rt.unload_with_dependents(id) -> Vec<ComponentId>         // dependents first
@@ -39,7 +44,7 @@ set_wasi_shim_url(url)                                    // browser: where WASI
 set_jco_runtime_url(Some(url))                            // browser: share jco's runtime (opt-in)
 bindgen!({ path: "wit", world: "w" })                     // typed bindings (below)
 Val                                                       // dynamic component-model values
-Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports }  // default: nothing granted
+Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports, blocking_sleeps }  // default: nothing granted
 ```
 
 ## Linking rules (same on every backend)
@@ -82,7 +87,9 @@ Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports }  
    `unload_with_dependents` removes the whole subtree. To swap out a mod, unload it with
    its dependents, then load the new version followed by the dependents again.
 7. **Reentrancy:** a call chain may not re-enter a component that is already on the
-   stack (A → B → A). That's `Error::Reentrant`, not a deadlock.
+   stack (A → B → A). That's `Error::Reentrant`, not a deadlock. While a call is suspended
+   in an async host function, the runtime accepts other calls (`Runtime::caller`), and the
+   same rule applies: a component on the suspended stack is busy.
 8. **Resources** exported by a component can be used by any component linked to it:
    - constructors, methods and statics;
    - `own` and `borrow` handles, including inside records, lists, options and results;
@@ -153,8 +160,9 @@ instructions run per call into a component (a runaway guest gets `Error::OutOfFu
 `timeout` limits the wall-clock time per call (`Error::Timeout`). It covers guests that
 loop without a fuel limit and, natively, guests that sleep or wait in WASI, which fuel
 doesn't see (a 3 s sleep under a fuel budget used to hold the host for the full 3 s).
-Time spent in host functions counts but isn't interrupted. A component that trapped is
-poisoned and can only be unloaded.
+Time spent in host functions counts. A synchronous host function isn't interrupted, but
+the wait for an async one ends at the deadline (`Error::Timeout`), and the component is
+poisoned. A component that trapped is poisoned and can only be unloaded.
 
 ## Native
 
@@ -226,6 +234,11 @@ poisoned and can only be unloaded.
   - **Version check:** the shadowed instance name pins wasmtime-wasi's interface version
     (`MONOTONIC_CLOCK`). The timeout scenario's sleeping guest fails if that ever stops
     matching.
+- **Nested calls** (`Caller`): `call` copies out what it needs (the slot, name, exports
+  and `Keys`) under a short shared borrow of the runtime, and doesn't hold it while the
+  guest runs. So an async host function's future, run by `block_on` inside the host call,
+  can call in again. A component on the stack has its slot locked, so `try_lock` makes a
+  call into it `Error::Reentrant`, as for any reentrant call.
 - The calls are synchronous inside `async fn`s. wasmtime-wasi drives its own Tokio, so don't
   call from a current-thread Tokio runtime.
 
@@ -394,6 +407,37 @@ its canonical-ABI implementation and semantics instead of writing our own.
   instances, so the error isn't turned into an err value. The outermost caller then returns
   the pending error. `ComponentExit` maps to `Error::Exit`, and anything else to
   `Error::Trap`.
+- **Async host functions** (`host_func_async`, or a JS host function with `async`) use
+  JSPI (`WebAssembly.Suspending` / `promising`): the guest's stack suspends while the
+  function's promise is pending, and the page goes on.
+  - **Which components are async:** decided at load, before transpiling, since links are
+    fixed then (`async_imports` in `web.rs`). An import is async when it resolves to an
+    async host function, or to anything exported by an async component. Its names go to
+    js-component-bindgen 2.20's `AsyncMode::JavaScriptPromiseIntegration` as
+    `iface#func`, with and without the version (jco matches the component's import name),
+    and as bare names at the top level.
+  - **Exports:** an async component has *every* export made promise-returning (`"*"`).
+    jco works out which exports can actually suspend, but doesn't report it, and a
+    consumer must know before it is transpiled. So everything importing from an async
+    component is async too.
+  - **Cost:** JSPI turns off `perf_sync_fast_path` for that component. Through the JS SDK
+    in Chromium, `add` (no host call) went from 12.6 µs to 15.4 µs per call, and `greet`
+    (one async host call, which suspends) from 17.8 µs to 54.4 µs. Sync components are
+    unaffected.
+  - **Cache:** the set of async imports is part of the transpile cache key, in memory and
+    in IndexedDB. Pre-transpiled components can't import async functions
+    (`Error::Unsupported`), and nor can anything without JSPI.
+  - **Calls:** `callGuarded` keeps a component busy until its promise settles. `through`
+    passes promises between components, and `call` / `call_js` await them (`settle`). The
+    `hosts` table isn't borrowed across that wait.
+  - **Timeouts:** `raceDeadline` races each suspending import (an async host function, or
+    a call into an async provider) against the *importing* component's deadline. If the
+    deadline wins, the call fails with `Error::Timeout`, and the component is marked
+    `poisoned`, so later calls are `Error::Trap`. That matches native, where wasmtime
+    refuses to enter the instance again. A promise settling late is ignored.
+  - **Errors:** jco's suspending wrapper records an error from such an import as a trap,
+    so an async host function's error poisons the component, as natively. The error itself
+    is still reported through `pending` as `Error::Host`.
 - **WASI.** `@bytecodealliance/preview2-shim` 0.32's browser build is loaded with
   `import()` from `set_wasi_shim_url`. The default is a pinned jsDelivr URL, and the tests
   serve a vendored copy. The browser build only uses relative imports, so a plain static
@@ -424,11 +468,25 @@ its canonical-ABI implementation and semantics instead of writing our own.
     call's deadline; the module then hits `unreachable`. The import comes after the
     module's other imported functions, so its own functions move up by one. `Reencode`'s
     `function_index` hook renumbers every call, export, element and start.
-  - **Sleeps:** a guest can't block in a browser. Its `pollable.block()` returns at once,
-    so a sleep ends early instead of holding the page. `web.js` replaces the shim's
-    `block` with a check that creates no promise: in synchronous bindings nothing can
-    await it, and the shim's own promise rejected unhandled once the guest dropped the
-    pollable.
+  - **Sleeps:** a synchronous guest can't block in a browser. By default its
+    `pollable.block()` returns at once, so a sleep ends early instead of holding the page.
+    `web.js` replaces the shim's `block` with a check that creates no promise: in
+    synchronous bindings nothing can await it, and the shim's own promise rejected
+    unhandled once the guest dropped the pollable.
+  - **`Config::blocking_sleeps`:** sleeps really wait, with the guest suspended (JSPI).
+    - **Async imports:** the component's `wasi:io/poll` `[method]pollable.block` and `poll`
+      join its async imports, so it's an async component, with the cost described under
+      async host functions.
+    - **Tagging:** jco calls `block` on the shim's shared `Pollable` prototype, so it can't
+      differ per component. Instead the component gets its own monotonic clock
+      (`blockingClock`), whose `subscribe-duration` / `subscribe-instant` tag the pollable
+      with the component's state. The patched `block` waits with the shim's own promise
+      for tagged pollables, raced against the deadline (`raceDeadline`), and keeps the
+      no-op for the rest. `poll` is the shim's, which calls `block`.
+    - **Deadlines:** as natively, a sleep that would end past the call's deadline fails
+      the call at once with `Error::Timeout`, and poisons the component.
+    - **Limits:** only clock pollables are tagged, so waits on streams still return at
+      once. Pre-transpiled components can't use it.
 
   A custom `instantiateCore` collects each module's fuel global and tick counter, and
   supplies its `check`. `callGuarded` refills
@@ -452,6 +510,8 @@ its canonical-ABI implementation and semantics instead of writing our own.
   - `host_func_js`: the import *is* the host's JS function, wrapped by `hostJs` so a
     throw becomes a host error, and owned host handles passed in are released (the host
     owns them now, as in the Rust path).
+    `hostFunc`'s options map to `host_func_js_opts`: `withCaller` puts the caller's id
+    first, and `async` makes it an async host function (see Web).
   - `host_resource_js`: the drop callback is a JS function.
   - `call_js`: jco values in and out. Arguments are checked against the WIT types first
     (`from_js` in check-only mode), because jco would coerce `"x"` to `0` for a `u32`.
@@ -462,6 +522,10 @@ its canonical-ABI implementation and semantics instead of writing our own.
   operation while another runs.
   - **Asynchronous methods** return promises (`future_to_promise`) that wait their turn.
   - **Synchronous methods** use `try_lock` and throw `kind: "Busy"` rather than block.
+  - **Calls during a suspended call:** JS only runs during a call if that call is suspended
+    in an async host function. So when a call holds the lock (`calling`), another `call`
+    goes in at once through the runtime's `Caller` instead of waiting, which would
+    deadlock a host function that calls the runtime. It is reentrancy-checked as usual.
 - **Errors:** JS `Error`s whose `kind` is the `Error` variant's name, plus its fields
   (`component`, `import`, `dependents`, …).
 - **Package:** 1.8 MB packed (9.8 MB wasm). `npm pack` ships `index.js`, `index.d.ts`,
@@ -546,6 +610,113 @@ check that unloaded host handles are collected (Chromium with `--expose-gc`).
 `tests/bindgen.rs` compiles bindings for a WIT file with every supported type
 (`tests/wit/kitchen.wit`) and checks their conversions.
 
+## Worker isolation
+
+Implemented as library primitives plus a recipe (`js/examples/worker-groups`). The goal: wall-clock timeouts that can stop any guest, and pages that
+stay responsive while components run. In browsers that needs workers, because only
+`worker.terminate()` stops a guest the tick check can't reach.
+
+**Approach: primitives in the library, orchestration in the consumer.** A *group* is just a
+`Runtime` in a dedicated worker. The SDK already uses only what a module worker has
+(`import()` of Blob URLs, IndexedDB, `performance.now`). Placement, transport, termination,
+restarts, linking across workers and concurrency are left to the consumer, shown by a recipe.
+The library adds only what needs its internals: transpiling with JSPI and suspending guests.
+
+JSPI (`WebAssembly.Suspending` / `WebAssembly.promising`) is Baseline 2026: Chrome and Edge
+137, Firefox 153, Safari 27, Node.js 25. On an engine without it, loading a component that
+needs it fails with `Error::Unsupported`. Components that don't need it are unaffected.
+
+### Primitives
+
+1. **Async host functions** (done). `host_func_async(iface, name, |caller, args| async {..})`
+   in Rust; `hostFunc(iface, name, fn, { async: true })` in the JS SDK. In browsers the
+   guest suspends (JSPI) while the page goes on; natively the future runs to completion on
+   the calling thread, in a small `block_on` that gives up at the call's deadline. A
+   timeout during the wait poisons the component on both backends. The browser details
+   (which components become async, cost, cache key, timeouts) are under Web.
+2. **Nested calls during suspension** (done). While a call is suspended in an async host
+   function, the same runtime accepts other calls. Without this, forwarding deadlocks: A in
+   runtime 1 calls B in runtime 2, which calls C back in runtime 1. The `nested_calls`
+   scenario runs exactly that chain on both backends.
+   - **API:** `rt.caller()` returns a `Caller`, which is just the runtime's key: `Copy`,
+     `Send` and `Sync`, so `Send + Sync` host functions can capture it. `caller.call(..)`
+     finds the runtime in a thread-local registry, on the thread host functions run on.
+     `Runtime::call` keeps `&mut self`.
+   - **Borrows:** the backend sits in an `Rc<RefCell<..>>`. Both backends' `call` take only
+     short shared borrows, not while the guest runs or awaits. `load` keeps its borrow on
+     purpose, so a call in during a load is `Error::Reentrant`, not a panic. A `Caller`
+     whose runtime is gone gets `Error::Unsupported`.
+   - **Reentrancy:** a call into a component on the suspended stack is `Error::Reentrant`;
+     other components run normally.
+   - **JS SDK:** a `call` while a call holds the lock goes in through the `Caller` (see
+     JavaScript SDK). So a JS async host function can call the runtime, and other calls
+     the page makes during a suspension run too.
+   - **Out of scope:** overlapping top-level calls from Rust. Those stay serial.
+3. **Interface signatures** (done). `ComponentInfo::functions` (JS `info.functions`) lists the
+   functions of each imported and exported interface by full name, with WIT names
+   (`[method]counter.get` included). Names are all forwarding needs, since `Val`s (and
+   jco values) pass through unchanged, so parameter types weren't added.
+   `rt.forward_interface(iface, &funcs, |caller, func, args| async {..})` (JS
+   `rt.forwardInterface(iface, funcs, (func, args, caller) => ..)`) registers an async host
+   function per function. Resources don't cross runtimes this way.
+4. **Real sleeps** (done). `Config::blocking_sleeps` (JS `blockingSleeps`) makes
+   `wasi:io/poll`'s `block` / `poll` suspending imports, so clock sleeps wait while the page
+   goes on. A sleep past the deadline fails at once, as natively. It's off by default,
+   keeping the early return. Natively it does nothing, because sleeps always wait there.
+   Details under Web, Limits.
+5. **The caller's identity** (done). `host_func_with_caller` gives the host function the
+   calling `ComponentId` before its arguments, for routing, call chains and permissions.
+   The JS SDK's `hostFunc(iface, name, fn, { withCaller: true })` passes the id as a
+   number first (`host_func_js_with_caller`). The id is known before instantiation on both
+   backends, so calls made while a component starts up see it too, and `reload` keeps it.
+   `host_func` is `host_func_with_caller` ignoring the id. Typed bindings don't expose it
+   yet.
+6. **The SDK in workers** (done). It needed no changes: it uses only what a module worker
+   has.
+   - **Sharing the module:** `initialize()` accepts a `WebAssembly.Module` (wasm-bindgen
+     takes one), so the page compiles the SDK once and posts it to each worker. The recipe's
+     `sdkModule()` does this.
+   - **Cache:** the IndexedDB transpile cache is already shared, since it's per origin.
+   - **Pre-transpiled components:** workers can use the build without the `transpiler`
+     feature and load components pre-transpiled with `crosscomponent-transpile`, so they
+     don't carry the transpiler at all.
+   - **Tests:** the SDK test `worker groups` runs the SDK in module workers, through the
+     recipe.
+
+### Left to the consumer
+
+| Concern | How, with which primitive |
+|---|---|
+| **Placement** (one runtime, one per component, groups) | a `Runtime` per worker (6) |
+| **Transport** | JSPI over `postMessage` (1). A SharedArrayBuffer + `Atomics.wait` transport already works with sync host functions, if the page is cross-origin isolated (COOP/COEP). |
+| **Hub vs direct `MessagePort`s** | their choice (1, 2) |
+| **Values** | jco values through `call_js` / `host_func_js`; they structured-clone as they are |
+| **Host resources** | `host_resource` on the receiving side, with the consumer's token as `rep` |
+| **Component resources** | a `host_resource` proxy on the consumer's side, `Held` objects in a table on the owner's side (3) |
+| **Running guests past the deadline** | a watchdog and `worker.terminate()`. The in-guest tick check still runs inside the worker. |
+| **Poisoning and restart** | a terminated worker takes its runtime with it. Restarting means a new worker, loading the bytes again and re-forwarding. |
+| **Linking across workers** | forwarding host functions (1–3). Host interfaces already take priority over components. |
+| **Reentrancy across runtimes** | the chain (component ids) carried in the consumer's messages (5) |
+| **Concurrency** | One chain at a time per cluster of linked runtimes, one lock each: deterministic and easy. A wait-for graph gives more parallelism but fails nondeterministically; documented as such and not recommended. |
+
+**What forwarding can't express:** what rule 13 rules out anyway. Proxies cover resources
+the *provider* owns, and component resources as host function parameters and results (rule
+12) let a forwarder hold them on the owner's side.
+
+### Plan
+
+1. ✅ Async host functions, `blocking_sleeps`, caller identity (1, 4, 5): the JSPI transpile
+   mode and timeouts while suspended.
+2. ✅ Nested calls during suspension (2).
+3. ✅ Signatures and `forwardInterface` (3), the SDK in workers (6), and the recipe
+   `js/examples/worker-groups`: a group per worker, a watchdog, restarts and forwarding
+   between groups through a main-thread hub. The recipe doubles as the test: a chain
+   from group a to group b, through the page and back into a; an endless loop stopped by
+   the watchdog; a restart with the same ids.
+
+If consumers all end up copying the recipe, it can become an optional module later without
+changing the core.
+
 ## Releasing
 
 Four packages, published in this order (each depends on the ones before):
@@ -583,10 +754,13 @@ runs clippy and rustdoc with warnings denied, the native tests, and the browser 
    defined by the host, and component-defined resources held by the host as `Val`s.
    Component resources also work as host function parameters and results.
 4. ✅ Typed bindings (`bindgen!`), resource functions included.
-5. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
-   runtime, for wall-clock timeouts.
-6. ✅ JS SDK (npm package `crosscomponent`, `js/`). Next: worker-isolated runtimes (groups
-   of components called asynchronously).
+5. ✅ Browser limits (metering and memory rewriting). ✅ Async host functions (JSPI) and
+   host functions told their caller, `blocking_sleeps`, and nested calls during
+   suspension (`Runtime::caller`). Wall-clock timeouts that stop any guest are a
+   documented pattern: runtimes in workers (`js/examples/worker-groups`, see Worker
+   isolation).
+6. ✅ JS SDK (npm package `crosscomponent`, `js/`), including `forwardInterface`, the SDK in
+   workers, and the `worker-groups` recipe (see Worker isolation). Next: publishing.
 7. ✅ Release prep: crates.io and npm metadata, packaging verified, CI
    (`.github/workflows/crosscomponent.yml`). See "Releasing".
 8. Component-model async / WASI 0.3.

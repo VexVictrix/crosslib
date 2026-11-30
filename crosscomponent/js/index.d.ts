@@ -24,6 +24,13 @@ export interface Config {
 	timeout?: number | null;
 	/** Patterns of what it may import (`"wasi:cli/*"`, `"game:api/world"`, a top-level function, `"*"`). `null`: anything (default). */
 	allowImports?: string[] | null;
+	/**
+	 * Whether WASI sleeps really wait, the component suspended (JSPI) while the page goes on.
+	 * Default `false`: they return at once. A sleep that would end past `timeout`'s deadline
+	 * fails the call at once with `"Timeout"`. Makes the component, and those importing from
+	 * it, async: slower calls.
+	 */
+	blockingSleeps?: boolean;
 }
 
 /** Thrown by the SDK. `kind` names the failure; some kinds carry more fields. */
@@ -78,6 +85,21 @@ export interface ComponentInfo {
 	exportFuncs: string[];
 	/** Imported interfaces WASI doesn't provide. */
 	requires: string[];
+	/** The functions of each imported or exported interface, by its full name, with WIT names (`"[method]counter.get"`). */
+	functions: Record<string, string[]>;
+}
+
+/** Options for `Runtime.hostFunc`. */
+export interface HostFuncOptions {
+	/** Pass the calling component's id before the arguments. */
+	withCaller?: boolean;
+	/**
+	 * `fn` may return a promise, and the component waits for it, suspended (JSPI), while the
+	 * page goes on. Components that import it, and those that import from them, are
+	 * transpiled for JSPI: slower calls, and a browser with JSPI is needed. The component's
+	 * `timeout` covers the wait. What it rejects with traps the component.
+	 */
+	async?: boolean;
 }
 
 /** Loaded components, the host's functions and resource types, and the links between them. */
@@ -92,8 +114,17 @@ export declare class Runtime {
 	 * What `fn` throws fails the component's call with a `"Host"` error. Component-defined
 	 * resources arrive as their owners' objects (as `call` returns them): owned ones are
 	 * yours, and borrowed ones are only valid during the call.
+	 *
+	 * With `{ withCaller: true }`, `fn` is called with the calling component's id first,
+	 * then the arguments.
 	 */
-	hostFunc(iface: string, name: string, fn: (...args: any[]) => any): this;
+	hostFunc(iface: string, name: string, fn: (...args: any[]) => any, options?: HostFuncOptions): this;
+	/**
+	 * Provides interface `iface` by forwarding each of `funcs` (WIT names, as
+	 * `inspect(bytes).functions[iface]` lists them) to `fn(func, args, caller)`, as async host
+	 * functions. Values pass through as they are; resources don't cross this way.
+	 */
+	forwardInterface(iface: string, funcs: string[], fn: (func: string, args: any[], caller: number) => any): this;
 	/** Defines resource type `name` of host interface `iface`; `drop(rep)` runs when a component drops its handle. */
 	hostResource(iface: string, name: string, drop?: (rep: number) => void): ResourceType;
 	/** Loads, links and instantiates a component. Resolves to its id. */
@@ -124,8 +155,11 @@ export declare class Runtime {
 	stderr(id: number): string;
 }
 
-/** Loads the SDK's own wasm module (done for you; call it to load the module from `wasmUrl`). */
-export declare function initialize(wasmUrl?: string | URL): Promise<unknown>;
+/**
+ * Loads the SDK's own wasm module (done for you). Call it first to load the module from
+ * `wasmUrl`, or to pass a `WebAssembly.Module` compiled once and posted to each worker.
+ */
+export declare function initialize(wasmUrl?: string | URL | WebAssembly.Module): Promise<unknown>;
 /** What a component imports and exports, without loading it. */
 export declare function inspect(source: Source): Promise<ComponentInfo>;
 /** Where WASI comes from: `@bytecodealliance/preview2-shim` 0.32's `dist/browser/index.js` (absolute URL). */

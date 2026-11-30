@@ -552,6 +552,29 @@ pub async fn component_resources_in_host_functions(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// Host functions defined with `host_func_with_caller` learn which component called them,
+/// including during instantiation and after a reload (which keeps the id).
+pub async fn host_function_caller(f: &Fixtures) -> Result {
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let mut rt = runtime(false);
+	let s = seen.clone();
+	ok!(rt.host_func_with_caller("test:fixtures/log", "log", move |caller, _| {
+		s.lock().unwrap().push(caller);
+		Ok(vec![])
+	}));
+	let a = ok!(rt.load("provider", &f["provider"]).await);
+	let b = ok!(rt.load("provider", &f["provider"]).await);
+	ensure!(a != b, "same id twice");
+	let math = "test:fixtures/math";
+	ok!(rt.call(b, math, "greet", &["b".into()]).await);
+	ok!(rt.call(a, math, "greet", &["a".into()]).await);
+	ok!(rt.reload(a, &f["provider"]).await);
+	ok!(rt.call(a, math, "greet", &["a".into()]).await);
+	let got = seen.lock().unwrap().clone();
+	ensure!(got == [b, a, a], "callers {got:?}, expected [{b}, {a}, {a}]");
+	Ok(())
+}
+
 /// Loading the same bytes again reuses the compiled (natively) or transpiled (browser)
 /// component. Instances must still be separate: their own state, and a trap in one
 /// doesn't stop the other.
@@ -715,6 +738,32 @@ pub async fn timeout(f: &Fixtures) -> Result {
 	#[cfg(not(target_family = "wasm"))]
 	ensure!(started.elapsed() < Duration::from_secs(5), "sleeper held the host for {:?}", started.elapsed());
 
+	// With `blocking_sleeps`, browsers wait too: a sleep past the deadline ends the call at
+	// once, as natively, and a shorter one really waits.
+	let blocking = Config { blocking_sleeps: true, ..quick.clone() };
+	let id = match rt.load_with("sleeper", &f["sleeper"], blocking.clone()).await {
+		// Pre-transpiled components (the lean browser build) can't use blocking sleeps.
+		Err(Error::Unsupported(m)) if m.contains("pre-transpiled") => None,
+		r => Some(ok!(r)),
+	};
+	if let Some(id) = id {
+		let started = now_ms();
+		let r = rt.call(id, "test:fixtures/app", "run", &[]).await;
+		ensure!(matches!(r, Err(Error::Timeout)), "blocking sleeper: {r:?}");
+		let held = now_ms() - started;
+		ensure!(held.total_cmp(&1000.0).is_lt(), "the sleep held the call for {held} ms");
+		let r = rt.call(id, "test:fixtures/app", "run", &[]).await;
+		ensure!(matches!(r, Err(Error::Trap(_))), "after the timeout: {r:?}");
+
+		let short = Config { args: vec!["sleeper".into(), "60".into()], ..blocking };
+		let id = ok!(rt.load_with("sleeper", &f["sleeper"], short).await);
+		let started = now_ms();
+		let out = ok!(rt.call(id, "test:fixtures/app", "run", &[]).await);
+		let took = now_ms() - started;
+		ensure!(out == [Val::from("woke")], "short sleep: {out:?}");
+		ensure!(took.total_cmp(&55.0).is_ge(), "a 60 ms sleep took {took} ms");
+	}
+
 	// Each call gets the whole timeout, also calls from one component into another.
 	let mut rt = runtime(true);
 	let config = Config { timeout: Some(Duration::from_secs(2)), ..capture() };
@@ -724,6 +773,158 @@ pub async fn timeout(f: &Fixtures) -> Result {
 		ok!(rt.call(c, "test:fixtures/app", "run", &[]).await);
 	}
 	Ok(())
+}
+
+/// A future that is pending once before it completes, so an async host function really
+/// waits: natively the thread parks, in browsers the guest is suspended (JSPI).
+struct YieldOnce(bool);
+
+impl std::future::Future for YieldOnce {
+	type Output = ();
+	fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+		if self.0 {
+			return std::task::Poll::Ready(());
+		}
+		self.0 = true;
+		cx.waker().wake_by_ref();
+		std::task::Poll::Pending
+	}
+}
+
+/// Async host functions: the guest waits for them, components linked to one that imports
+/// them wait too, errors fail the call, and `Config::timeout` covers the wait.
+pub async fn async_host_functions(f: &Fixtures) -> Result {
+	use std::time::Duration;
+	let logged = Arc::new(Mutex::new(Vec::new()));
+	let mut rt = Runtime::new(capture()).unwrap();
+	let l = logged.clone();
+	ok!(rt.host_func_async("test:fixtures/log", "log", move |caller, args| {
+		let l = l.clone();
+		async move {
+			YieldOnce(false).await;
+			l.lock().unwrap().push((caller, args[0].as_str().unwrap_or_default().to_string()));
+			Ok(vec![])
+		}
+	}));
+	let p = match rt.load("provider", &f["provider"]).await {
+		// Pre-transpiled components (the lean browser build) can't import async functions.
+		Err(Error::Unsupported(m)) if m.contains("pre-transpiled") => return Ok(()),
+		r => ok!(r),
+	};
+	let r = ok!(rt.call(p, "test:fixtures/math", "greet", &["async".into()]).await);
+	ensure!(r == [Val::from("hello, async!")], "greet {r:?}");
+	let r = ok!(rt.call(p, "test:fixtures/math", "add", &[1u32.into(), 2u32.into()]).await);
+	ensure!(r == [Val::U32(3)], "add {r:?}");
+	// The consumer imports from the provider, so it waits too.
+	let c = ok!(rt.load("consumer", &f["consumer"]).await);
+	let out = ok!(rt.call(c, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("42 hello, consumer! (6, 3) Ok(18) Err(\"empty shape\")")], "run {out:?}");
+	let got = logged.lock().unwrap().clone();
+	ensure!(got == [(p, "greeting async".to_string()), (p, "greeting consumer".to_string())], "logged {got:?}");
+
+	let mut rt = Runtime::new(capture()).unwrap();
+	ok!(rt.host_func_async("test:fixtures/log", "log", |_, _| async {
+		YieldOnce(false).await;
+		Err("no logging".to_string())
+	}));
+	let p = ok!(rt.load("provider", &f["provider"]).await);
+	let err = rt.call(p, "test:fixtures/math", "greet", &["x".into()]).await.err();
+	ensure!(matches!(&err, Some(Error::Host(m)) if m == "no logging"), "host error: {err:?}");
+
+	// A wait past the deadline ends the call.
+	let mut rt = Runtime::new(Config { timeout: Some(Duration::from_millis(100)), ..capture() }).unwrap();
+	ok!(rt.host_func_async("test:fixtures/log", "log", |_, _| std::future::pending()));
+	let p = ok!(rt.load("provider", &f["provider"]).await);
+	let err = rt.call(p, "test:fixtures/math", "greet", &["x".into()]).await.err();
+	ensure!(matches!(err, Some(Error::Timeout)), "timeout: {err:?}");
+	let after = rt.call(p, "test:fixtures/math", "add", &[1u32.into(), 2u32.into()]).await;
+	// The timeout trapped the component, as on every backend: it can only be unloaded.
+	ensure!(matches!(after, Err(Error::Trap(_))), "after timeout: {after:?}");
+	Ok(())
+}
+
+/// Calls into a runtime while one of its calls is suspended in an async host function
+/// (`Runtime::caller`): forwarding between two runtimes and back, and reentrancy.
+pub async fn nested_calls(f: &Fixtures) -> Result {
+	let math = "test:fixtures/math";
+	// Runtime 1: a provider, p1.
+	let mut rt1 = runtime(true);
+	let p1 = match rt1.load("provider", &f["provider"]).await {
+		Ok(id) => id,
+		Err(e) => return Err(format!("loading p1: {e}")),
+	};
+	let back = rt1.caller();
+
+	// Runtime 2: a provider, p2, whose `log` calls back into runtime 1.
+	let mut rt2 = Runtime::new(capture()).unwrap();
+	let nested = Arc::new(Mutex::new(Vec::new()));
+	let n = nested.clone();
+	ok!(rt2.host_func_async("test:fixtures/log", "log", move |_, _| {
+		let n = n.clone();
+		async move {
+			let r = back.call(p1, "test:fixtures/math", "add", &[Val::U32(1), Val::U32(2)]).await;
+			n.lock().unwrap().push(format!("{r:?}"));
+			Ok(vec![])
+		}
+	}));
+	let p2 = match rt2.load("provider", &f["provider"]).await {
+		// Pre-transpiled components (the lean browser build) can't import async functions.
+		Err(Error::Unsupported(m)) if m.contains("pre-transpiled") => return Ok(()),
+		r => ok!(r),
+	};
+
+	// Runtime 1 gets `math` from runtime 2: a consumer there, c1, calls p2 through it.
+	let forward = rt2.caller();
+	let funcs = ok!(inspect(&f["provider"])).functions.remove("test:fixtures/math@0.1.0").unwrap_or_default();
+	ensure!(funcs == ["add", "greet", "translate", "area"], "math functions {funcs:?}");
+	ok!(rt1.forward_interface(math, &funcs, move |_, func, args| async move {
+		forward.call(p2, "test:fixtures/math", &func, &args).await.map_err(|e| e.to_string())
+	}));
+	let c1 = ok!(rt1.load("consumer", &f["consumer"]).await);
+	// c1 (runtime 1) -> p2 (runtime 2) -> log -> p1 (runtime 1, while c1 waits).
+	let out = ok!(rt1.call(c1, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("42 hello, consumer! (6, 3) Ok(18) Err(\"empty shape\")")], "run {out:?}");
+	let got = nested.lock().unwrap().clone();
+	ensure!(got == ["Ok([U32(3)])"], "nested calls {got:?}");
+
+	// Calling a component that is waiting is reentrant: p2 -> log -> p2.
+	let mut rt = Runtime::new(capture()).unwrap();
+	let me = rt.caller();
+	let id = Arc::new(Mutex::new(None));
+	let (i, n) = (id.clone(), nested.clone());
+	ok!(rt.host_func_async("test:fixtures/log", "log", move |_, _| {
+		let (i, n) = (i.clone(), n.clone());
+		async move {
+			let target = i.lock().unwrap().expect("loaded");
+			let r = me.call(target, "test:fixtures/math", "add", &[Val::U32(1), Val::U32(2)]).await;
+			n.lock().unwrap().push(format!("{}", matches!(r, Err(Error::Reentrant(_)))));
+			Ok(vec![])
+		}
+	}));
+	let p = ok!(rt.load("provider", &f["provider"]).await);
+	*id.lock().unwrap() = Some(p);
+	let r = ok!(rt.call(p, math, "greet", &["x".into()]).await);
+	ensure!(r == [Val::from("hello, x!")], "greet {r:?}");
+	let got = nested.lock().unwrap().clone();
+	ensure!(got.last().map(String::as_str) == Some("true"), "reentrant call: {got:?}");
+
+	// Once the runtime is gone, its callers fail.
+	drop(rt);
+	let r = me.call(p, math, "add", &[Val::U32(1), Val::U32(2)]).await;
+	ensure!(matches!(r, Err(Error::Unsupported(_))), "after drop: {r:?}");
+	Ok(())
+}
+
+/// Milliseconds on a clock that works on every target.
+fn now_ms() -> f64 {
+	#[cfg(target_family = "wasm")]
+	return js_sys::Date::now();
+	#[cfg(not(target_family = "wasm"))]
+	{
+		use std::sync::OnceLock;
+		static START: OnceLock<std::time::Instant> = OnceLock::new();
+		START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+	}
 }
 
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
@@ -755,5 +956,8 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("load_order_and_reload", load_order_and_reload(f).await),
 		("timeout", timeout(f).await),
 		("component_resources_in_host_functions", component_resources_in_host_functions(f).await),
+		("host_function_caller", host_function_caller(f).await),
+		("async_host_functions", async_host_functions(f).await),
+		("nested_calls", nested_calls(f).await),
 	]
 }

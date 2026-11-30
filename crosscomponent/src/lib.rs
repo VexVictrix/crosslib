@@ -61,7 +61,7 @@ pub use backend::JsHandles;
 #[cfg(feature = "bindgen")]
 pub use crosscomponent_macro::bindgen;
 
-use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, fmt, marker::PhantomData, rc::Rc, sync::Arc};
 
 /// Identifies a component loaded into a [`Runtime`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -88,28 +88,61 @@ impl fmt::Display for ComponentId {
 /// A host function: takes the guest's arguments and returns its results.
 pub type HostFn = Arc<dyn Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
 
+/// A host function that is also told which component called it.
+pub type CallerHostFn = Arc<dyn Fn(ComponentId, &[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
+
+/// What an async host function returns.
+pub type HostFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Val>, String>>>>;
+
+/// An async host function, told which component called it.
+pub type AsyncHostFn = Arc<dyn Fn(ComponentId, Vec<Val>) -> HostFuture + Send + Sync>;
+
+/// A host function defined in Rust.
+#[derive(Clone)]
+pub(crate) enum HostFunc {
+	Sync(CallerHostFn),
+	Async(AsyncHostFn),
+}
+
+#[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(dead_code))]
+impl HostFunc {
+	pub(crate) fn is_async(&self) -> bool {
+		matches!(self, HostFunc::Async(_))
+	}
+}
+
+/// A JavaScript host function (JS SDK), and whether it takes the caller's id first.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[derive(Clone)]
+pub(crate) struct JsHostFn {
+	pub(crate) f: js_sys::Function,
+	pub(crate) with_caller: bool,
+	/// Returns a promise, which the guest waits for (JSPI).
+	pub(crate) is_async: bool,
+}
+
 /// Called with a host resource's `rep` when a component drops its last owned handle.
 pub(crate) type DropFn = Arc<dyn Fn(u32) + Send + Sync>;
 
 /// Everything the host defines for components: functions and resource types, by interface.
 #[derive(Default)]
 pub(crate) struct HostDefs {
-	funcs: BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
+	funcs: BTreeMap<InterfaceName, BTreeMap<String, HostFunc>>,
 	/// Shared with [`typed::Cx`], so typed handles can find their resource types.
 	resources: typed::ResourceMap,
 	/// Interface -> the name of the component that should provide it (`set_provider`).
 	providers: BTreeMap<InterfaceName, String>,
 	/// Host functions written in JavaScript (the JS SDK), called with jco's values directly.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	js_funcs: BTreeMap<InterfaceName, BTreeMap<String, js_sys::Function>>,
+	js_funcs: BTreeMap<InterfaceName, BTreeMap<String, JsHostFn>>,
 }
 
 /// One host interface, as seen by an importing component.
 pub(crate) struct HostInterface<'a> {
-	funcs: Option<&'a BTreeMap<String, HostFn>>,
+	funcs: Option<&'a BTreeMap<String, HostFunc>>,
 	resources: Option<BTreeMap<String, ResourceType>>,
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	js_funcs: Option<&'a BTreeMap<String, js_sys::Function>>,
+	js_funcs: Option<&'a BTreeMap<String, JsHostFn>>,
 }
 
 impl HostDefs {
@@ -134,12 +167,12 @@ impl HostDefs {
 }
 
 impl HostInterface<'_> {
-	pub(crate) fn func(&self, name: &str) -> Option<HostFn> {
+	pub(crate) fn func(&self, name: &str) -> Option<HostFunc> {
 		self.funcs?.get(name).cloned()
 	}
 
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-	pub(crate) fn js_func(&self, name: &str) -> Option<js_sys::Function> {
+	pub(crate) fn js_func(&self, name: &str) -> Option<JsHostFn> {
 		self.js_funcs?.get(name).cloned()
 	}
 
@@ -180,7 +213,9 @@ pub struct Config {
 	/// `None` means unlimited. Running out is [`Error::Timeout`]. Natively it also covers
 	/// guests that sleep or wait in WASI: a wait that would end past the deadline ends the
 	/// call at once. In browsers a guest can't block, and the time is checked every million
-	/// or so instructions. Time spent in host functions counts but isn't interrupted.
+	/// or so instructions. Time spent in host functions counts. A synchronous one isn't
+	/// interrupted, but a wait for an async one ([`Runtime::host_func_async`]) ends at the
+	/// deadline, and the component is then poisoned, as by a trap.
 	pub timeout: Option<std::time::Duration>,
 	/// What the component may import. `None` allows everything. Otherwise each import must
 	/// match a pattern, or loading fails with [`Error::Denied`]:
@@ -193,6 +228,14 @@ pub struct Config {
 	/// (`wasi:cli/*`, `wasi:io/*`, `wasi:clocks/*`, ...). [`Config::allow_imports`] has the
 	/// usual set.
 	pub allow_imports: Option<Vec<String>>,
+	/// Browsers: whether a guest's WASI sleeps really wait (default `false`: they return at
+	/// once, since a synchronous guest can't wait in a page). With `true` the guest suspends
+	/// (JSPI) for the sleep while the page goes on, and a sleep that would end past
+	/// [`timeout`](Self::timeout)'s deadline ends the call at once with [`Error::Timeout`],
+	/// as natively. Like importing an async host function, it makes the component and those
+	/// importing from it async (slower calls; see DESIGN.md). Natively sleeps always wait,
+	/// so it does nothing there.
+	pub blocking_sleeps: bool,
 }
 
 impl Default for Config {
@@ -206,6 +249,7 @@ impl Default for Config {
 			max_memory: Some(64 << 20),
 			timeout: None,
 			allow_imports: None,
+			blocking_sleeps: false,
 		}
 	}
 }
@@ -244,7 +288,10 @@ impl Config {
 ///
 /// Not `Send` on any target, because in the browser it holds JavaScript objects.
 pub struct Runtime {
-	inner: backend::Runtime,
+	/// Shared with [`Caller`]s (through `RUNTIMES`), which call in while a call is suspended.
+	inner: Rc<RefCell<backend::Runtime>>,
+	/// This runtime's key in `RUNTIMES`.
+	key: u64,
 	host: HostDefs,
 	/// What each component was loaded from, for [`reload`](Runtime::reload).
 	sources: BTreeMap<ComponentId, Source>,
@@ -261,8 +308,16 @@ struct Source {
 impl Runtime {
 	/// Creates a runtime. `config` is used by [`load`](Self::load).
 	pub fn new(config: Config) -> Result<Self, Error> {
+		let inner = Rc::new(RefCell::new(backend::Runtime::new(config)?));
+		let key = NEXT_RUNTIME.with(|n| {
+			let k = n.get();
+			n.set(k + 1);
+			k
+		});
+		RUNTIMES.with(|r| r.borrow_mut().insert(key, Rc::downgrade(&inner)));
 		Ok(Self {
-			inner: backend::Runtime::new(config)?,
+			inner,
+			key,
 			host: HostDefs::default(),
 			sources: BTreeMap::new(),
 			_not_send: PhantomData,
@@ -283,8 +338,72 @@ impl Runtime {
 		func: &str,
 		f: impl Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
 	) -> Result<&mut Self, Error> {
+		self.host_func_with_caller(interface, func, move |_, args| f(args))
+	}
+
+	/// Like [`host_func`](Self::host_func), and `f` is also given the [`ComponentId`] of the
+	/// component calling it: for routing, permissions, or telling apart several
+	/// components that import the same interface. During instantiation the id is the one
+	/// the component is about to get, and after [`reload`](Self::reload) it is the same id.
+	pub fn host_func_with_caller(
+		&mut self,
+		interface: &str,
+		func: &str,
+		f: impl Fn(ComponentId, &[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
+	) -> Result<&mut Self, Error> {
+		self.define(interface, func, HostFunc::Sync(Arc::new(f)))
+	}
+
+	/// Defines an async host function: the guest waits for the future, natively by running
+	/// it to completion on the calling thread, in browsers by suspending the guest (JSPI)
+	/// while the page goes on. `f` is given the calling component's id and the arguments.
+	///
+	/// In browsers a component that imports an async function is transpiled for JSPI, and so
+	/// are components that import from it (see DESIGN.md): their calls are slower, and they
+	/// need a browser with JSPI. Pre-transpiled components can't import async functions.
+	///
+	/// [`Config::timeout`] covers the wait: when the deadline passes first, the call fails
+	/// with [`Error::Timeout`] and the future is dropped (natively) or ignored (in browsers).
+	pub fn host_func_async<F, Fut>(&mut self, interface: &str, func: &str, f: F) -> Result<&mut Self, Error>
+	where
+		F: Fn(ComponentId, Vec<Val>) -> Fut + Send + Sync + 'static,
+		Fut: std::future::Future<Output = Result<Vec<Val>, String>> + 'static,
+	{
+		self.define(interface, func, HostFunc::Async(Arc::new(move |caller, args| Box::pin(f(caller, args)))))
+	}
+
+	/// Provides interface `interface` by forwarding each of `funcs` (WIT names, as
+	/// [`ComponentInfo::functions`] lists them) to `f(caller, func, args)`, as async host
+	/// functions: typically to a component in another runtime, through its [`Caller`], or to
+	/// another worker. Values pass through as they are, so `f` can hand them to
+	/// [`Caller::call`] and return its results.
+	///
+	/// Resources don't cross runtimes this way: an interface whose functions take or return
+	/// handles needs the consumer's own bookkeeping (see DESIGN.md, Worker isolation).
+	///
+	/// ```ignore
+	/// let funcs = &inspect(&provider_bytes)?.functions["test:fixtures/math@0.1.0"];
+	/// let to = other.caller();
+	/// rt.forward_interface("test:fixtures/math", funcs, move |_, func, args| async move {
+	///     to.call(provider, "test:fixtures/math", &func, &args).await.map_err(|e| e.to_string())
+	/// })?;
+	/// ```
+	pub fn forward_interface<F, Fut>(&mut self, interface: &str, funcs: &[String], f: F) -> Result<&mut Self, Error>
+	where
+		F: Fn(ComponentId, String, Vec<Val>) -> Fut + Send + Sync + 'static,
+		Fut: std::future::Future<Output = Result<Vec<Val>, String>> + 'static,
+	{
+		let f = Arc::new(f);
+		for func in funcs {
+			let (f, name) = (f.clone(), func.clone());
+			self.host_func_async(interface, func, move |caller, args| f(caller, name.clone(), args))?;
+		}
+		Ok(self)
+	}
+
+	fn define(&mut self, interface: &str, func: &str, f: HostFunc) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
-		self.host.funcs.entry(name).or_default().insert(func.to_string(), Arc::new(f));
+		self.host.funcs.entry(name).or_default().insert(func.to_string(), f);
 		Ok(self)
 	}
 
@@ -304,7 +423,7 @@ impl Runtime {
 		drop: impl Fn(u32) + Send + Sync + 'static,
 	) -> Result<ResourceType, Error> {
 		let iface = InterfaceName::parse(interface)?;
-		let ty = self.inner.define_resource(Arc::new(drop));
+		let ty = self.inner.borrow_mut().define_resource(Arc::new(drop));
 		self.host.resources.write().unwrap().entry(iface).or_default().insert(name.to_string(), ty);
 		Ok(ty)
 	}
@@ -317,7 +436,31 @@ impl Runtime {
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn host_func_js(&mut self, interface: &str, func: &str, f: js_sys::Function) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
-		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), f);
+		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller: false, is_async: false });
+		Ok(self)
+	}
+
+	/// Browser only (for the JS SDK): [`host_func_js`](Self::host_func_js), with the calling
+	/// component's id (a number, [`ComponentId::index`]) passed before the arguments.
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub fn host_func_js_with_caller(&mut self, interface: &str, func: &str, f: js_sys::Function) -> Result<&mut Self, Error> {
+		self.host_func_js_opts(interface, func, f, true, false)
+	}
+
+	/// Browser only (for the JS SDK): [`host_func_js`](Self::host_func_js) with options:
+	/// `with_caller` passes the calling component's id first; `is_async` means `f` returns a
+	/// promise, which the guest waits for (see [`host_func_async`](Self::host_func_async)).
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub fn host_func_js_opts(
+		&mut self,
+		interface: &str,
+		func: &str,
+		f: js_sys::Function,
+		with_caller: bool,
+		is_async: bool,
+	) -> Result<&mut Self, Error> {
+		let name = InterfaceName::parse(interface)?;
+		self.host.js_funcs.entry(name).or_default().insert(func.to_string(), JsHostFn { f, with_caller, is_async });
 		Ok(self)
 	}
 
@@ -326,7 +469,7 @@ impl Runtime {
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn host_resource_js(&mut self, interface: &str, name: &str, drop: js_sys::Function) -> Result<ResourceType, Error> {
 		let iface = InterfaceName::parse(interface)?;
-		let ty = self.inner.define_resource_js(drop.into());
+		let ty = self.inner.borrow_mut().define_resource_js(drop.into());
 		self.host.resources.write().unwrap().entry(iface).or_default().insert(name.to_string(), ty);
 		Ok(ty)
 	}
@@ -343,14 +486,14 @@ impl Runtime {
 		func: &str,
 		args: &js_sys::Array,
 	) -> Result<wasm_bindgen::JsValue, Error> {
-		self.inner.call_js(id, interface, func, args).await
+		backend::Runtime::call_js(&self.inner, id, interface, func, args).await
 	}
 
 	/// Browser only (for the JS SDK): makes and reads JavaScript handles of host resource
 	/// type `ty`.
 	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	pub fn js_handles(&self, ty: ResourceType) -> JsHandles {
-		self.inner.js_handles(ty)
+		self.inner.borrow().js_handles(ty)
 	}
 
 	/// The context typed bindings convert values with (see [`typed`]).
@@ -361,7 +504,7 @@ impl Runtime {
 	/// Loads, links and instantiates a component with the runtime's [`Config`]. Its exported
 	/// interfaces become available to components loaded after it. `name` is for messages.
 	pub async fn load(&mut self, name: &str, bytes: &[u8]) -> Result<ComponentId, Error> {
-		let config = self.inner.config().clone();
+		let config = self.inner.borrow().config().clone();
 		self.load_with(name, bytes, config).await
 	}
 
@@ -375,7 +518,7 @@ impl Runtime {
 		if config.allow_imports.is_some() {
 			config.check_imports(name, &inspect(bytes).map_err(|e| prefix(name, e))?)?;
 		}
-		let id = self.inner.load(name, bytes, config.clone(), &self.host, id).await?;
+		let id = load_into(&self.inner, name, bytes, config.clone(), &self.host, id).await?;
 		self.sources.insert(id, source);
 		Ok(id)
 	}
@@ -384,7 +527,7 @@ impl Runtime {
 	/// [`Config`]. Returns their ids in the order given. If one fails, the ones loaded so far
 	/// are unloaded again. See [`load_all_with`](Self::load_all_with).
 	pub async fn load_all(&mut self, components: &[(&str, &[u8])]) -> Result<Vec<ComponentId>, Error> {
-		let config = self.inner.config().clone();
+		let config = self.inner.borrow().config().clone();
 		let with: Vec<_> = components.iter().map(|&(n, b)| (n, b, config.clone())).collect();
 		self.load_all_with(&with).await
 	}
@@ -509,7 +652,7 @@ impl Runtime {
 	/// may omit or loosen the version (`test:fixtures/math` matches `test:fixtures/math@0.1.0`).
 	/// An empty `interface` calls a function exported at the top level of the component.
 	pub async fn call(&mut self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
-		self.inner.call(id, interface, func, args).await
+		backend::Runtime::call(&self.inner, id, interface, func, args).await
 	}
 
 	/// Runs a WASI command (`wasi:cli/run`). `Ok` if it returned success or exited with 0.
@@ -528,7 +671,7 @@ impl Runtime {
 	/// Unloads component `id`. Fails with [`Error::InUse`] if components linked to it are
 	/// still loaded; see [`unload_with_dependents`](Self::unload_with_dependents).
 	pub fn unload(&mut self, id: ComponentId) -> Result<(), Error> {
-		let dependents = self.inner.dependents(id)?;
+		let dependents = self.inner.borrow().dependents(id)?;
 		if !dependents.is_empty() {
 			return Err(Error::InUse { id, dependents });
 		}
@@ -536,7 +679,7 @@ impl Runtime {
 	}
 
 	fn unload_one(&mut self, id: ComponentId) -> Result<(), Error> {
-		self.inner.unload(id)?;
+		self.inner.borrow_mut().unload(id)?;
 		self.sources.remove(&id);
 		Ok(())
 	}
@@ -553,7 +696,8 @@ impl Runtime {
 	}
 
 	fn collect_dependents(&self, id: ComponentId, order: &mut Vec<ComponentId>) -> Result<(), Error> {
-		for d in self.inner.dependents(id)? {
+		let dependents = self.inner.borrow().dependents(id)?;
+		for d in dependents {
 			self.collect_dependents(d, order)?;
 		}
 		if !order.contains(&id) {
@@ -564,27 +708,105 @@ impl Runtime {
 
 	/// The loaded components, oldest first.
 	pub fn components(&self) -> Vec<ComponentId> {
-		self.inner.components()
+		self.inner.borrow().components()
 	}
 
 	/// The interfaces component `id` exports, with their full names.
 	pub fn exports(&self, id: ComponentId) -> Result<Vec<InterfaceName>, Error> {
-		self.inner.exports(id)
+		self.inner.borrow().exports(id)
 	}
 
 	/// The components `id` was linked to when it was loaded.
 	pub fn dependencies(&self, id: ComponentId) -> Result<Vec<ComponentId>, Error> {
-		self.inner.dependencies(id)
+		self.inner.borrow().dependencies(id)
 	}
 
 	/// Output captured from component `id` with [`Output::Capture`] (empty otherwise).
 	pub fn stdout(&self, id: ComponentId) -> Result<String, Error> {
-		self.inner.output(id, false)
+		self.inner.borrow().output(id, false)
 	}
 
 	/// Like [`stdout`](Self::stdout), for stderr.
 	pub fn stderr(&self, id: ComponentId) -> Result<String, Error> {
-		self.inner.output(id, true)
+		self.inner.borrow().output(id, true)
+	}
+}
+
+/// Loads into the backend, borrowing it throughout on purpose: a call through a [`Caller`]
+/// meanwhile (from a start function's async host function) fails with `Reentrant` instead of
+/// seeing a half-loaded runtime.
+#[allow(clippy::await_holding_refcell_ref)]
+async fn load_into(
+	inner: &RefCell<backend::Runtime>,
+	name: &str,
+	bytes: &[u8],
+	config: Config,
+	host: &HostDefs,
+	id: Option<ComponentId>,
+) -> Result<ComponentId, Error> {
+	inner.borrow_mut().load(name, bytes, config, host, id).await
+}
+
+thread_local! {
+	/// The runtimes on this thread, for [`Caller`]s.
+	static RUNTIMES: RefCell<BTreeMap<u64, std::rc::Weak<RefCell<backend::Runtime>>>> = RefCell::default();
+	static NEXT_RUNTIME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for Runtime {
+	fn drop(&mut self) {
+		let _ = RUNTIMES.try_with(|r| r.borrow_mut().remove(&self.key));
+	}
+}
+
+impl Runtime {
+	/// A handle that calls into this runtime while one of its calls is suspended in an async
+	/// host function ([`host_func_async`](Self::host_func_async)): capture it in the host
+	/// function and call [`Caller::call`] from its future.
+	pub fn caller(&self) -> Caller {
+		Caller { key: self.key }
+	}
+}
+
+/// Calls into a [`Runtime`] while one of its calls is suspended in an async host function
+/// (see [`Runtime::caller`]), for example to forward a call to a component in another
+/// runtime and back.
+///
+/// It is just the runtime's key: `Copy`, `Send` and `Sync`, so host functions can capture
+/// it. It finds the runtime on the calling thread, where host functions run.
+///
+/// A call into a component that is on the suspended call's stack (itself waiting) is
+/// [`Error::Reentrant`], as is any call while the runtime is busy otherwise, such as
+/// loading. Once the runtime is dropped, calls fail with [`Error::Unsupported`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+	key: u64,
+}
+
+impl Caller {
+	fn runtime(&self) -> Result<Rc<RefCell<backend::Runtime>>, Error> {
+		RUNTIMES
+			.with(|r| r.borrow().get(&self.key).and_then(|w| w.upgrade()))
+			.ok_or_else(|| Error::Unsupported("the runtime is gone, or on another thread".into()))
+	}
+
+	/// Like [`Runtime::call`].
+	pub async fn call(&self, id: ComponentId, interface: &str, func: &str, args: &[Val]) -> Result<Vec<Val>, Error> {
+		let rt = self.runtime()?;
+		backend::Runtime::call(&rt, id, interface, func, args).await
+	}
+
+	/// Browser only (for the JS SDK): like [`Runtime::call_js`].
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	pub async fn call_js(
+		&self,
+		id: ComponentId,
+		interface: &str,
+		func: &str,
+		args: &js_sys::Array,
+	) -> Result<wasm_bindgen::JsValue, Error> {
+		let rt = self.runtime()?;
+		backend::Runtime::call_js(&rt, id, interface, func, args).await
 	}
 }
 

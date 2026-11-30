@@ -48,7 +48,16 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
   - `args`, `env`;
   - `stdout` / `stderr`: `"discard"`, `"inherit"` or `"capture"`;
   - `fuel`, `maxMemory`, and `timeout` (milliseconds, per call);
-  - `allowImports`: patterns such as `"wasi:cli/*"` or `"game:api/world"`.
+  - `allowImports`: patterns such as `"wasi:cli/*"` or `"game:api/world"`;
+  - `blockingSleeps`: WASI sleeps really wait, the component suspended (JSPI) while your
+    page goes on. Off by default (sleeps return at once); it makes calls slower.
+- **Host functions:** `rt.hostFunc(iface, name, fn, options)`.
+  - `{ withCaller: true }` passes the calling component's id first.
+  - `{ async: true }`: `fn` may return a promise, and the component waits for it,
+    suspended (JSPI), while your page goes on. The component's `timeout` covers the wait;
+    running out, or `fn` rejecting, leaves the component usable only for unloading.
+    Components that import an async function, and those importing from them, make slower
+    calls; pre-transpiled components can't import one.
 - **Linking:** each import comes from the host, or from the most recently loaded component
   exporting it. Choose a different one with `rt.setProvider(iface, name)`.
   - `rt.loadAll([...])` loads a batch in dependency order.
@@ -68,8 +77,16 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
   (`setPersistentCache(false)` turns that off).
 - **Pre-transpiled components** (made with the `crosscomponent-transpile` crate) load
   like components, without transpiling in the page.
+- **Forwarding:** `rt.forwardInterface(iface, funcs, (func, args, caller) => ...)` provides
+  an interface by passing its calls on, typically to a component in another runtime or
+  worker; `inspect(bytes).functions[iface]` lists the function names.
+- **Workers:** the SDK runs in module workers. `initialize(module)` takes a
+  `WebAssembly.Module` compiled once on the page. `examples/worker-groups` is a recipe for
+  groups of components in workers, with a watchdog that terminates a stuck worker.
 - **Concurrency:** operations run one at a time. A synchronous method called while one is
-  running throws `"Busy"`.
+  running throws `"Busy"`. The exception: while a call waits in an async host function,
+  other calls go in at once, so an async host function can itself call the runtime. A
+  call into a component that is waiting fails with `"Reentrant"`.
 
 ## Building and testing
 
