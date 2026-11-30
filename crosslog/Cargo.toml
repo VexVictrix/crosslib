@@ -1,26 +1,20 @@
 [package]
 name = "crosslog"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["VexVictrix <vexvictrix@gmail.com>"]
 description = "A library for logging and printing on both native platforms and WebAssembly."
-edition = "2021"
-
-[lib]
-crate-type = ["cdylib", "rlib"]
-
-[dependencies]
-log = "0.4.34"
+edition = "2024"
+license = "MIT OR Apache-2.0"
 
 [features]
-default = ["debug"]
-debug = ["dep:console_error_panic_hook"]
+default = ["panic-hook"]
+# Route panics to the browser console (no effect natively).
+panic-hook = ["dep:console_error_panic_hook"]
 
-[target.wasm32-unknown-unknown.dependencies]
-wasm-logger = "0.2.0"
-web-sys = "0.3.104"
-wasm-bindgen = "0.2.127"
+[dependencies]
+log = "0.4"
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-sys = { version = "0.3", features = ["console"] }
+wasm-bindgen = "0.2"
 console_error_panic_hook = { version = "0.1.7", optional = true }
-
-[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-env_logger = "0.11.11"
-
