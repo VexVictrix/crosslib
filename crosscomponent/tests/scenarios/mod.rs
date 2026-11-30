@@ -1,12 +1,13 @@
 //! Scenarios shared by the native tests (tests/native.rs) and the browser tests (web-test/).
 //! Each returns `Err(message)` instead of panicking, so one failure doesn't abort a browser run.
 
-use crosscomponent::{Config, Error, Output, Runtime, Val};
+use crosscomponent::{Config, Error, Output, ResourceType, Runtime, Val};
+use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
 
 /// Fixture name -> component bytes (see fixtures/).
 pub type Fixtures = HashMap<&'static str, Vec<u8>>;
-pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user"];
+pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user"];
 
 macro_rules! ensure {
 	($cond:expr, $($msg:tt)+) => {
@@ -179,6 +180,113 @@ pub async fn resources_through_a_relay(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+/// The host's entities: (last rep, rep -> (name, x), drops of entities that didn't exist).
+pub type Entities = Arc<Mutex<(u32, HashMap<u32, (String, i32)>, u32)>>;
+
+/// A runtime whose host defines `test:fixtures/game` and its `entity` resource.
+pub fn game_runtime() -> (Runtime, Entities, ResourceType) {
+	let mut rt = runtime(false);
+	let world: Entities = Arc::default();
+	let game = "test:fixtures/game@0.1.0";
+	let w = world.clone();
+	let entity = rt.host_resource(game, "entity", move |rep| {
+		let mut w = w.lock().unwrap();
+		if w.1.remove(&rep).is_none() {
+			w.2 += 1;
+		}
+	})
+	.unwrap();
+	let spawn = move |world: &Entities, name: String, x: i32| {
+		let mut w = world.lock().unwrap();
+		w.0 += 1;
+		let rep = w.0;
+		w.1.insert(rep, (name, x));
+		entity.own(rep)
+	};
+	let w = world.clone();
+	rt.host_func(game, "[constructor]entity", move |args| match args {
+		[Val::String(name)] => Ok(vec![spawn(&w, name.clone(), 0)]),
+		other => Err(format!("constructor args {other:?}")),
+	})
+	.unwrap();
+	let w = world.clone();
+	rt.host_func(game, "[static]entity.spawn", move |args| match args {
+		[Val::S32(x)] => Ok(vec![spawn(&w, format!("spawned{x}"), *x)]),
+		other => Err(format!("spawn args {other:?}")),
+	})
+	.unwrap();
+	let w = world.clone();
+	rt.host_func(game, "[method]entity.name", move |args| {
+		let rep = args[0].as_resource(entity).ok_or("not an entity")?;
+		let w = w.lock().unwrap();
+		Ok(vec![Val::String(w.1.get(&rep).ok_or("no such entity")?.0.clone())])
+	})
+	.unwrap();
+	let w = world.clone();
+	rt.host_func(game, "[method]entity.move-by", move |args| match args {
+		[e, Val::S32(dx)] => {
+			let rep = e.as_resource(entity).ok_or("not an entity")?;
+			let mut w = w.lock().unwrap();
+			let ent = w.1.get_mut(&rep).ok_or("no such entity")?;
+			ent.1 += dx;
+			Ok(vec![Val::S32(ent.1)])
+		}
+		other => Err(format!("move-by args {other:?}")),
+	})
+	.unwrap();
+	let w = world.clone();
+	rt.host_func(game, "despawn", move |args| match args {
+		[Val::Resource(r)] if r.is_owned() && r.ty() == entity => {
+			w.lock().unwrap().1.remove(&r.rep());
+			Ok(vec![])
+		}
+		other => Err(format!("despawn args {other:?}")),
+	})
+	.unwrap();
+	let w = world.clone();
+	rt.host_func(game, "count", move |_| Ok(vec![Val::U32(w.lock().unwrap().1.len() as u32)])).unwrap();
+	(rt, world, entity)
+}
+
+/// Resources defined by the host: constructors, methods, statics, own handles given back
+/// to the host, drops, handles passed to and returned from `Runtime::call`, and handles
+/// moving between components.
+pub async fn host_resources(f: &Fixtures) -> Result {
+	let (mut rt, world, entity) = game_runtime();
+	let count = || world.lock().unwrap().1.len();
+	let m = ok!(rt.load("host-mod", &f["host_mod"]).await);
+	let out = ok!(rt.call(m, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("a x=5 y=7 counts=2,1,0")], "run {out:?}");
+	ensure!(count() == 0, "entities left: {}", count());
+
+	// A handle returned to the host belongs to it; the host can lend it back.
+	let keeper = "test:fixtures/keeper";
+	let out = ok!(rt.call(m, keeper, "handoff", &[]).await);
+	let [Val::Resource(r)] = out.as_slice() else { return Err(format!("handoff {out:?}")) };
+	ensure!(r.is_owned() && r.ty() == entity && count() == 1, "handoff {r:?}");
+	let out = ok!(rt.call(m, keeper, "inspect", &[Val::Resource(r.borrow())]).await);
+	ensure!(out == [Val::from("handed at 0")], "inspect {out:?}");
+	world.lock().unwrap().1.remove(&r.rep());
+
+	// From one component to another, then back to the host.
+	let u = ok!(rt.load("host-mod-user", &f["host_mod_user"]).await);
+	let out = ok!(rt.call(u, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("handed at 0 held=1 after=0")], "user run {out:?}");
+	ensure!(count() == 0, "entities left: {}", count());
+
+	// Unloading drops what a component still holds. In browsers that happens when the
+	// garbage collector gets to it, so only check it natively.
+	ok!(rt.call(m, keeper, "keep", &[Val::U32(3)]).await);
+	ensure!(count() == 3, "kept {}", count());
+	ok!(rt.unload_with_dependents(m));
+	if !cfg!(target_family = "wasm") {
+		ensure!(count() == 0, "entities left after unload: {}", count());
+	}
+	let bad = world.lock().unwrap().2;
+	ensure!(bad == 0, "{bad} drops of entities that didn't exist");
+	Ok(())
+}
+
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
 	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
 		Ok([Val::U32(n)]) => Ok(*n),
@@ -199,5 +307,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("memory_limit", memory_limit(f).await),
 		("resources_between_components", resources_between_components(f).await),
 		("resources_through_a_relay", resources_through_a_relay(f).await),
+		("host_resources", host_resources(f).await),
 	]
 }

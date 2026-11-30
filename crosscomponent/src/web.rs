@@ -4,10 +4,11 @@
 //! decoded with wit-parser. See DESIGN.md.
 
 use crate::{
-	ComponentId, Config, Error, HostFn, InterfaceName, Output, Val,
+	ComponentId, Config, DropFn, Error, HostDefs, HostFn, HostInterface, InterfaceName, Output, Resource, ResourceType,
+	Val,
 	limits::{self, Limits},
 };
-use heck::ToLowerCamelCase;
+use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use js_component_bindgen::{InstantiationMode, TranspileOpts, transpile};
 use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
 use std::{
@@ -17,7 +18,8 @@ use std::{
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use wit_parser::{
-	Function as WitFunc, Resolve, Type, TypeDefKind, WorldId, WorldItem, WorldKey,
+	Function as WitFunc, FunctionKind, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId, TypeOwner, WorldId,
+	WorldItem, WorldKey,
 	decoding::{DecodedWasm, decode},
 };
 
@@ -54,6 +56,31 @@ extern "C" {
 	fn classify_error(e: &JsValue) -> Object;
 	#[wasm_bindgen(js_name = hostError)]
 	fn host_error(message: &str) -> JsValue;
+	#[wasm_bindgen(js_name = hostProto)]
+	fn host_proto(drop: &JsValue) -> JsValue;
+	#[wasm_bindgen(js_name = hostClass)]
+	fn host_class(proto: &JsValue, key: u32, ctor: &JsValue) -> JsValue;
+	#[wasm_bindgen(js_name = addMethod)]
+	fn add_method(proto: &JsValue, name: &str, f: &JsValue);
+	#[wasm_bindgen(js_name = hostInstance)]
+	fn host_instance(proto: &JsValue, key: u32, rep: u32, owned: bool, drop: &JsValue) -> JsValue;
+	#[wasm_bindgen(js_name = hostRep)]
+	fn host_rep(o: &JsValue, key: u32, take: bool) -> JsValue;
+}
+
+/// A host resource type's JS side: its shared prototype and its drop callback.
+#[derive(Clone)]
+struct HostType {
+	proto: JsValue,
+	drop: JsValue,
+}
+
+type HostTypes = Rc<RefCell<HashMap<u32, HostType>>>;
+
+/// What value conversion needs: the component's WIT, and the host resource types.
+struct Cx<'a> {
+	types: &'a Types,
+	hosts: &'a HashMap<u32, HostType>,
 }
 
 /// Pinned `@bytecodealliance/preview2-shim` browser entry point.
@@ -86,6 +113,8 @@ type SinkClosure = Closure<dyn Fn(Uint8Array)>;
 struct Types {
 	resolve: Resolve,
 	world: WorldId,
+	/// The component's resource types that the host defines -> their keys.
+	handles: HashMap<TypeId, u32>,
 }
 
 struct Loaded {
@@ -108,11 +137,12 @@ pub struct Runtime {
 	next_id: u64,
 	/// The error raised by a host function, kept here while a JS exception unwinds the guest.
 	pending: Rc<RefCell<Option<Error>>>,
+	hosts: HostTypes,
 }
 
 impl Runtime {
 	pub fn new(config: Config) -> Result<Self, Error> {
-		Ok(Self { config, components: BTreeMap::new(), next_id: 0, pending: Rc::default() })
+		Ok(Self { config, components: BTreeMap::new(), next_id: 0, pending: Rc::default(), hosts: HostTypes::default() })
 	}
 
 	pub fn config(&self) -> &Config {
@@ -124,10 +154,13 @@ impl Runtime {
 		name: &str,
 		bytes: &[u8],
 		config: Config,
-		host: &BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
+		host: &HostDefs,
 	) -> Result<ComponentId, Error> {
 		let types = match decode(bytes).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))? {
-			DecodedWasm::Component(resolve, world) => Rc::new(Types { resolve, world }),
+			DecodedWasm::Component(resolve, world) => {
+				let handles = host_handles(&resolve, host);
+				Rc::new(Types { resolve, world, handles })
+			}
 			DecodedWasm::WitPackage(..) => return Err(Error::Invalid(format!("{name}: a WIT package, not a component"))),
 		};
 		let opts = TranspileOpts {
@@ -172,22 +205,9 @@ impl Runtime {
 					.import_interfaces()
 					.find(|(n, _)| n.base == base)
 					.ok_or_else(|| Error::Unsupported(format!("{name}: import {key} is not an interface")))?;
-				if let Some((_, funcs)) = host.iter().find(|(n, _)| wanted.accepts(n)) {
-					let iface_types = &types.resolve.interfaces[iface].types;
-					if iface_types.values().any(|t| matches!(types.resolve.types[*t].kind, TypeDefKind::Resource)) {
-						return Err(Error::Unsupported(format!("{name}: import {wanted} (resources from the host)")));
-					}
-					let obj = Object::new();
-					for (fname, func) in &types.resolve.interfaces[iface].functions {
-						let f = funcs.get(fname).cloned().ok_or_else(|| Error::UnresolvedImport {
-							component: name.to_string(),
-							import: format!("{wanted}#{fname}"),
-						})?;
-						let closure = host_closure(types.clone(), func.clone(), f, self.pending.clone());
-						set(&obj, &fname.to_lower_camel_case(), &variadic(closure.as_ref()));
-						closures.push(closure);
-					}
-					obj.into()
+				if let Some(def) = host.interface(&wanted) {
+					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name };
+					ctx.object(iface, &self.hosts, &self.pending, &mut closures)?.into()
 				} else {
 					let (&pid, provider) = self
 						.components
@@ -271,17 +291,19 @@ impl Runtime {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", wit.params.len(), args.len())));
 		}
 		let resolve = &c.types.resolve;
+		let hosts = self.hosts.borrow();
+		let cx = &Cx { types: &c.types, hosts: &hosts };
 		let js_args = Array::new();
 		for (p, v) in wit.params.iter().zip(args) {
-			js_args.push(&to_js(resolve, &p.ty, v)?);
+			js_args.push(&to_js(cx, &p.ty, v)?);
 		}
 		self.pending.borrow_mut().take();
 		match call_guarded(&c.state, &f, &js_args) {
 			Ok(ret) => Ok(match &wit.result {
 				None => vec![],
 				Some(ty) => match result_types(resolve, ty) {
-					Some((ok, _)) => vec![Val::Result(Ok(opt_from_js(resolve, ok, &ret)?))],
-					None => vec![from_js(resolve, ty, &ret)?],
+					Some((ok, _)) => vec![Val::Result(Ok(opt_from_js(cx, ok, &ret)?))],
+					None => vec![from_js(cx, ty, &ret)?],
 				},
 			}),
 			Err(e) => {
@@ -289,7 +311,7 @@ impl Runtime {
 				if get(&info, "kind").as_string().as_deref() == Some("component")
 					&& let Some((_, err)) = wit.result.as_ref().and_then(|t| result_types(resolve, t))
 				{
-					return Ok(vec![Val::Result(Err(opt_from_js(resolve, err, &get(&info, "payload"))?))]);
+					return Ok(vec![Val::Result(Err(opt_from_js(cx, err, &get(&info, "payload"))?))]);
 				}
 				Err(self.error(&c.name, &e))
 			}
@@ -314,6 +336,15 @@ impl Runtime {
 	}
 
 	/// Unloads `id`, first dropping (in their owners) the resources it still holds.
+	pub fn define_resource(&mut self, drop: DropFn) -> ResourceType {
+		let mut hosts = self.hosts.borrow_mut();
+		let key = hosts.len() as u32;
+		// Leaked to JS on purpose: finalizers may call it after the runtime is gone.
+		let drop = Closure::<dyn Fn(u32)>::new(move |rep| drop(rep)).into_js_value();
+		hosts.insert(key, HostType { proto: host_proto(&drop), drop });
+		ResourceType(key)
+	}
+
 	pub fn unload(&mut self, id: ComponentId) -> Result<(), Error> {
 		let c = self.components.remove(&id).ok_or(Error::NoSuchComponent(id))?;
 		dispose_owned(&c.state);
@@ -404,21 +435,22 @@ fn sink(out: Output, buf: &Rc<RefCell<Vec<u8>>>, sinks: &mut Vec<SinkClosure>) -
 	}
 }
 
-fn host_closure(types: Rc<Types>, func: WitFunc, f: HostFn, pending: Rc<RefCell<Option<Error>>>) -> JsClosure {
+fn host_closure(types: Rc<Types>, func: WitFunc, f: HostFn, pending: Rc<RefCell<Option<Error>>>, hosts: HostTypes) -> JsClosure {
 	Closure::new(move |args: Array| -> Result<JsValue, JsValue> {
-		let resolve = &types.resolve;
+		let hosts = hosts.borrow();
+		let cx = &Cx { types: &types, hosts: &hosts };
 		let run = || -> Result<JsValue, Error> {
 			let vals = func
 				.params
 				.iter()
 				.enumerate()
-				.map(|(i, p)| from_js(resolve, &p.ty, &args.get(i as u32)))
+				.map(|(i, p)| from_js(cx, &p.ty, &args.get(i as u32)))
 				.collect::<Result<Vec<_>, _>>()?;
 			let out = f(&vals).map_err(Error::Host)?;
 			match (&func.result, out.as_slice()) {
 				(None, []) => Ok(JsValue::UNDEFINED),
 				// For a `result` this is `{tag, val}`, which jco's import glue accepts.
-				(Some(ty), [v]) => to_js(resolve, ty, v),
+				(Some(ty), [v]) => to_js(cx, ty, v),
 				_ => Err(Error::Type(format!("host function {} returned {} values", func.name, out.len()))),
 			}
 		};
@@ -443,6 +475,135 @@ fn describe(e: &JsValue) -> String {
 		return format!("{}: {}", err.name(), err.message());
 	}
 	e.as_string().unwrap_or_else(|| format!("{e:?}"))
+}
+
+/// Maps the component's resource types that the host defines to their keys.
+fn host_handles(resolve: &Resolve, host: &HostDefs) -> HashMap<TypeId, u32> {
+	let mut out = HashMap::new();
+	for (tid, def) in resolve.types.iter() {
+		if !matches!(def.kind, TypeDefKind::Resource) {
+			continue;
+		}
+		let (TypeOwner::Interface(iid), Some(rname)) = (def.owner, &def.name) else { continue };
+		let Some(iface) = resolve.id_of(iid).and_then(|n| InterfaceName::parse(&n).ok()) else { continue };
+		if let Some(ty) = host.interface(&iface).and_then(|i| i.resource(rname)) {
+			out.insert(tid, ty.0);
+		}
+	}
+	out
+}
+
+/// Builds the import object of a host interface for one component.
+struct HostCtx<'a> {
+	types: &'a Rc<Types>,
+	def: &'a HostInterface<'a>,
+	wanted: &'a InterfaceName,
+	component: &'a str,
+}
+
+impl HostCtx<'_> {
+	fn missing(&self, item: &str) -> Error {
+		Error::UnresolvedImport { component: self.component.to_string(), import: format!("{}#{item}", self.wanted) }
+	}
+
+	fn closure(
+		&self,
+		func: &WitFunc,
+		pending: &Rc<RefCell<Option<Error>>>,
+		hosts: &HostTypes,
+		closures: &mut Vec<JsClosure>,
+	) -> Result<JsValue, Error> {
+		let f = self.def.func(&func.name).ok_or_else(|| self.missing(&func.name))?;
+		let closure = host_closure(self.types.clone(), func.clone(), f, pending.clone(), hosts.clone());
+		let js = closure.as_ref().clone();
+		closures.push(closure);
+		Ok(js)
+	}
+
+	/// Freestanding functions become functions; each resource becomes a class, with its
+	/// methods on the type's shared prototype and its statics on the class.
+	fn object(
+		&self,
+		iface: InterfaceId,
+		hosts: &HostTypes,
+		pending: &Rc<RefCell<Option<Error>>>,
+		closures: &mut Vec<JsClosure>,
+	) -> Result<Object, Error> {
+		let resolve = &self.types.resolve;
+		let i = &resolve.interfaces[iface];
+		let obj = Object::new();
+		let mut classes: HashMap<TypeId, (JsValue, JsValue)> = HashMap::new();
+		for (rname, &tid) in &i.types {
+			if !matches!(resolve.types[tid].kind, TypeDefKind::Resource) {
+				continue;
+			}
+			let key = self.def.resource(rname).ok_or_else(|| self.missing(rname))?.0;
+			let proto = hosts.borrow().get(&key).map(|h| h.proto.clone()).ok_or_else(|| self.missing(rname))?;
+			let ctor = match i.functions.values().find(|f| f.kind == FunctionKind::Constructor(tid)) {
+				Some(f) => variadic(&self.closure(f, pending, hosts, closures)?).into(),
+				None => JsValue::UNDEFINED,
+			};
+			let class = host_class(&proto, key, &ctor);
+			set(&obj, &rname.to_upper_camel_case(), &class);
+			classes.insert(tid, (proto, class));
+		}
+		for (fname, f) in &i.functions {
+			let class = |t: &TypeId| classes.get(t).ok_or_else(|| self.missing(fname));
+			match &f.kind {
+				FunctionKind::Constructor(_) => {}
+				FunctionKind::Freestanding => {
+					set(&obj, &fname.to_lower_camel_case(), &variadic(&self.closure(f, pending, hosts, closures)?));
+				}
+				FunctionKind::Method(t) => {
+					let (proto, _) = class(t)?;
+					add_method(proto, &f.item_name().to_lower_camel_case(), &self.closure(f, pending, hosts, closures)?);
+				}
+				FunctionKind::Static(t) => {
+					let (_, class) = class(t)?;
+					let js = variadic(&self.closure(f, pending, hosts, closures)?);
+					set(class, &f.item_name().to_lower_camel_case(), &js);
+				}
+				_ => return Err(Error::Unsupported(format!("{}: async host function {fname}", self.component))),
+			}
+		}
+		Ok(obj)
+	}
+}
+
+/// The resource type a handle refers to, following `use` aliases.
+fn resource_root(resolve: &Resolve, h: &Handle) -> TypeId {
+	let (Handle::Own(mut id) | Handle::Borrow(mut id)) = *h;
+	while let TypeDefKind::Type(Type::Id(next)) = resolve.types[id].kind {
+		id = next;
+	}
+	id
+}
+
+fn handle_key<'a>(cx: &'a Cx<'_>, h: &Handle) -> Result<(u32, &'a HostType), Error> {
+	let key = cx
+		.types
+		.handles
+		.get(&resource_root(&cx.types.resolve, h))
+		.copied()
+		.ok_or_else(|| Error::Unsupported("resources defined by components as values".into()))?;
+	let host = cx.hosts.get(&key).ok_or_else(|| Error::Type(format!("unknown resource type {key}")))?;
+	Ok((key, host))
+}
+
+fn handle_to_js(cx: &Cx, h: &Handle, r: &Resource) -> Result<JsValue, Error> {
+	let (key, host) = handle_key(cx, h)?;
+	if r.ty.0 != key {
+		return Err(Error::Type(format!("expected a handle of resource type {key}, got {r:?}")));
+	}
+	let owned = matches!(h, Handle::Own(_));
+	Ok(host_instance(&host.proto, key, r.rep, owned, &host.drop))
+}
+
+fn handle_from_js(cx: &Cx, h: &Handle, js: &JsValue) -> Result<Val, Error> {
+	let (key, _) = handle_key(cx, h)?;
+	let owned = matches!(h, Handle::Own(_));
+	let rep = host_rep(js, key, owned).as_f64().ok_or_else(|| Error::Type(format!("not a handle of resource type {key}")))?;
+	Ok(Val::Resource(Resource { ty: ResourceType(key), rep: rep as u32, owned }))
 }
 
 // ---- Values: crosscomponent::Val <-> jco's JavaScript representation ----
@@ -485,15 +646,16 @@ fn tagged(tag: &str, val: Option<JsValue>) -> JsValue {
 	obj.into()
 }
 
-fn opt_to_js(resolve: &Resolve, ty: Option<&Type>, v: &Option<Box<Val>>) -> Result<Option<JsValue>, Error> {
+fn opt_to_js(cx: &Cx, ty: Option<&Type>, v: &Option<Box<Val>>) -> Result<Option<JsValue>, Error> {
 	match (ty, v) {
-		(Some(t), Some(v)) => Ok(Some(to_js(resolve, t, v)?)),
+		(Some(t), Some(v)) => Ok(Some(to_js(cx, t, v)?)),
 		(None, None) => Ok(None),
 		_ => Err(Error::Type(format!("payload {v:?} doesn't match {ty:?}"))),
 	}
 }
 
-fn to_js(resolve: &Resolve, ty: &Type, v: &Val) -> Result<JsValue, Error> {
+fn to_js(cx: &Cx, ty: &Type, v: &Val) -> Result<JsValue, Error> {
+	let resolve = &cx.types.resolve;
 	let num = |x: f64| Ok(JsValue::from_f64(x));
 	match (ty, v) {
 		(Type::Bool, Val::Bool(b)) => Ok(JsValue::from_bool(*b)),
@@ -520,12 +682,12 @@ fn to_js(resolve: &Resolve, ty: &Type, v: &Val) -> Result<JsValue, Error> {
 							.find(|(n, _)| *n == f.name)
 							.map(|(_, v)| v)
 							.ok_or_else(|| Error::Type(format!("record is missing field {}", f.name)))?;
-						set(&obj, &f.name.to_lower_camel_case(), &to_js(resolve, &f.ty, fv)?);
+						set(&obj, &f.name.to_lower_camel_case(), &to_js(cx, &f.ty, fv)?);
 					}
 					Ok(obj.into())
 				}
 				(TypeDefKind::Tuple(t), Val::Tuple(xs)) if t.types.len() == xs.len() => {
-					t.types.iter().zip(xs).map(|(t, x)| to_js(resolve, t, x)).collect::<Result<Array, _>>().map(Into::into)
+					t.types.iter().zip(xs).map(|(t, x)| to_js(cx, t, x)).collect::<Result<Array, _>>().map(Into::into)
 				}
 				(TypeDefKind::Flags(fl), Val::Flags(set_flags)) => {
 					let obj = Object::new();
@@ -536,7 +698,7 @@ fn to_js(resolve: &Resolve, ty: &Type, v: &Val) -> Result<JsValue, Error> {
 				}
 				(TypeDefKind::Variant(var), Val::Variant(case, payload)) => {
 					let c = var.cases.iter().find(|c| c.name == *case).ok_or_else(|| mismatch(ty, v))?;
-					Ok(tagged(case, opt_to_js(resolve, c.ty.as_ref(), payload)?))
+					Ok(tagged(case, opt_to_js(cx, c.ty.as_ref(), payload)?))
 				}
 				(TypeDefKind::Enum(e), Val::Enum(case)) if e.cases.iter().any(|c| c.name == *case) => {
 					Ok(JsValue::from_str(case))
@@ -546,15 +708,16 @@ fn to_js(resolve: &Resolve, ty: &Type, v: &Val) -> Result<JsValue, Error> {
 					match (o, nested) {
 						(None, false) => Ok(JsValue::UNDEFINED),
 						(None, true) => Ok(tagged("none", None)),
-						(Some(x), false) => to_js(resolve, t, x),
-						(Some(x), true) => Ok(tagged("some", Some(to_js(resolve, t, x)?))),
+						(Some(x), false) => to_js(cx, t, x),
+						(Some(x), true) => Ok(tagged("some", Some(to_js(cx, t, x)?))),
 					}
 				}
 				(TypeDefKind::Result(r), Val::Result(res)) => match res {
-					Ok(p) => Ok(tagged("ok", opt_to_js(resolve, r.ok.as_ref(), p)?)),
-					Err(p) => Ok(tagged("err", opt_to_js(resolve, r.err.as_ref(), p)?)),
+					Ok(p) => Ok(tagged("ok", opt_to_js(cx, r.ok.as_ref(), p)?)),
+					Err(p) => Ok(tagged("err", opt_to_js(cx, r.err.as_ref(), p)?)),
 				},
-				(TypeDefKind::List(t), Val::List(xs)) => list_to_js(resolve, t, xs),
+				(TypeDefKind::List(t), Val::List(xs)) => list_to_js(cx, t, xs),
+				(TypeDefKind::Handle(h), Val::Resource(r)) => handle_to_js(cx, h, r),
 				(TypeDefKind::Resource | TypeDefKind::Handle(_) | TypeDefKind::Future(_) | TypeDefKind::Stream(_), _) => {
 					Err(Error::Unsupported("resources, futures and streams as values".into()))
 				}
@@ -566,7 +729,7 @@ fn to_js(resolve: &Resolve, ty: &Type, v: &Val) -> Result<JsValue, Error> {
 }
 
 /// Lists of numbers become typed arrays, as in jco.
-fn list_to_js(resolve: &Resolve, t: &Type, xs: &[Val]) -> Result<JsValue, Error> {
+fn list_to_js(cx: &Cx, t: &Type, xs: &[Val]) -> Result<JsValue, Error> {
 	macro_rules! typed {
 		($variant:ident, $rust:ty, $js:ty) => {{
 			let v = xs
@@ -590,18 +753,19 @@ fn list_to_js(resolve: &Resolve, t: &Type, xs: &[Val]) -> Result<JsValue, Error>
 		Type::S64 => typed!(S64, i64, js_sys::BigInt64Array),
 		Type::F32 => typed!(F32, f32, js_sys::Float32Array),
 		Type::F64 => typed!(F64, f64, js_sys::Float64Array),
-		_ => xs.iter().map(|x| to_js(resolve, t, x)).collect::<Result<Array, _>>().map(Into::into),
+		_ => xs.iter().map(|x| to_js(cx, t, x)).collect::<Result<Array, _>>().map(Into::into),
 	}
 }
 
-fn opt_from_js(resolve: &Resolve, ty: Option<&Type>, js: &JsValue) -> Result<Option<Box<Val>>, Error> {
+fn opt_from_js(cx: &Cx, ty: Option<&Type>, js: &JsValue) -> Result<Option<Box<Val>>, Error> {
 	match ty {
-		Some(t) => Ok(Some(Box::new(from_js(resolve, t, js)?))),
+		Some(t) => Ok(Some(Box::new(from_js(cx, t, js)?))),
 		None => Ok(None),
 	}
 }
 
-fn from_js(resolve: &Resolve, ty: &Type, js: &JsValue) -> Result<Val, Error> {
+fn from_js(cx: &Cx, ty: &Type, js: &JsValue) -> Result<Val, Error> {
+	let resolve = &cx.types.resolve;
 	fn int<T: TryFrom<i64>>(ty: &Type, js: &JsValue) -> Result<T, Error> {
 		let f = js.as_f64().ok_or_else(|| mismatch(ty, js))?;
 		if f.fract() != 0.0 {
@@ -644,14 +808,14 @@ fn from_js(resolve: &Resolve, ty: &Type, js: &JsValue) -> Result<Val, Error> {
 				TypeDefKind::Record(r) => Val::Record(
 					r.fields
 						.iter()
-						.map(|f| Ok((f.name.clone(), from_js(resolve, &f.ty, &get(js, &f.name.to_lower_camel_case()))?)))
+						.map(|f| Ok((f.name.clone(), from_js(cx, &f.ty, &get(js, &f.name.to_lower_camel_case()))?)))
 						.collect::<Result<_, Error>>()?,
 				),
 				TypeDefKind::Tuple(t) => Val::Tuple(
 					t.types
 						.iter()
 						.enumerate()
-						.map(|(i, t)| from_js(resolve, t, &Reflect::get_u32(js, i as u32).unwrap_or_default()))
+						.map(|(i, t)| from_js(cx, t, &Reflect::get_u32(js, i as u32).unwrap_or_default()))
 						.collect::<Result<_, _>>()?,
 				),
 				TypeDefKind::Flags(fl) => Val::Flags(
@@ -664,7 +828,7 @@ fn from_js(resolve: &Resolve, ty: &Type, js: &JsValue) -> Result<Val, Error> {
 				TypeDefKind::Variant(var) => {
 					let tag = tag()?;
 					let c = var.cases.iter().find(|c| c.name == tag).ok_or_else(|| mismatch(ty, js))?;
-					Val::Variant(tag, opt_from_js(resolve, c.ty.as_ref(), &get(js, "val"))?)
+					Val::Variant(tag, opt_from_js(cx, c.ty.as_ref(), &get(js, "val"))?)
 				}
 				TypeDefKind::Enum(e) => {
 					let s = js.as_string().filter(|s| e.cases.iter().any(|c| c.name == *s));
@@ -674,29 +838,30 @@ fn from_js(resolve: &Resolve, ty: &Type, js: &JsValue) -> Result<Val, Error> {
 					if is_option(resolve, t) {
 						match tag()?.as_str() {
 							"none" => Val::Option(None),
-							_ => Val::Option(Some(Box::new(from_js(resolve, t, &get(js, "val"))?))),
+							_ => Val::Option(Some(Box::new(from_js(cx, t, &get(js, "val"))?))),
 						}
 					} else if js.is_undefined() || js.is_null() {
 						Val::Option(None)
 					} else {
-						Val::Option(Some(Box::new(from_js(resolve, t, js)?)))
+						Val::Option(Some(Box::new(from_js(cx, t, js)?)))
 					}
 				}
 				TypeDefKind::Result(r) => match tag()?.as_str() {
-					"ok" => Val::Result(Ok(opt_from_js(resolve, r.ok.as_ref(), &get(js, "val"))?)),
-					"err" => Val::Result(Err(opt_from_js(resolve, r.err.as_ref(), &get(js, "val"))?)),
+					"ok" => Val::Result(Ok(opt_from_js(cx, r.ok.as_ref(), &get(js, "val"))?)),
+					"err" => Val::Result(Err(opt_from_js(cx, r.err.as_ref(), &get(js, "val"))?)),
 					_ => return Err(mismatch(ty, js)),
 				},
 				TypeDefKind::List(t) => {
 					let len = get(js, "length").as_f64().ok_or_else(|| mismatch(ty, js))? as u32;
 					Val::List(
 						(0..len)
-							.map(|i| from_js(resolve, t, &Reflect::get_u32(js, i).unwrap_or_default()))
+							.map(|i| from_js(cx, t, &Reflect::get_u32(js, i).unwrap_or_default()))
 							.collect::<Result<_, _>>()?,
 					)
 				}
-				TypeDefKind::Resource | TypeDefKind::Handle(_) | TypeDefKind::Future(_) | TypeDefKind::Stream(_) => {
-					return Err(Error::Unsupported("resources, futures and streams as values".into()));
+				TypeDefKind::Handle(h) => handle_from_js(cx, h, js)?,
+				TypeDefKind::Resource | TypeDefKind::Future(_) | TypeDefKind::Stream(_) => {
+					return Err(Error::Unsupported("futures and streams as values".into()));
 				}
 				_ => return Err(Error::Unsupported(format!("values of type {k:?}"))),
 			}

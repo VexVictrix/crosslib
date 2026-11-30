@@ -17,6 +17,9 @@ thin wrapper around it, so the linking rules live in one place.
 ```rust
 Runtime::new(Config) -> Result<Runtime>                   // !Send on every target
 rt.host_func("game:api/world@1.0.0", "spawn", |args: &[Val]| -> Result<Vec<Val>, String>)
+rt.host_resource("game:api/world@1.0.0", "entity", |rep| ..) -> ResourceType  // + host_funcs
+                                                          // "[constructor]entity", "[method]entity.x", ...
+ResourceType::own(rep) / ::borrow(rep) -> Val             // handles: Val::Resource(Resource)
 rt.load(name, &bytes).await -> Result<ComponentId>        // link + instantiate, uses rt's Config
 rt.load_with(name, &bytes, Config).await                  // per-component sandbox
 rt.call(id, "ns:pkg/iface", "func", &[Val]).await -> Result<Vec<Val>>
@@ -54,9 +57,21 @@ Config { args, env, stdout, stderr, fuel, max_memory }    // default: nothing gr
    A resource lives in its owner. Everyone else holds a stand-in, and dropping the last
    stand-in runs the owner's destructor. When a component is unloaded, the resources it
    still holds are dropped in their owners.
-6. **Not yet supported:**
-   - resources defined by the host (`host_func` interfaces with resources);
-   - resources as `Val`s in `Runtime::call`;
+6. **Host resources.** `host_resource` defines a resource type in a host interface.
+   - **Handles:** `Val::Resource` values carrying a `u32` rep that the host chooses
+     (an id, or an index into its own table).
+   - **Functions:** ordinary `host_func`s under their WIT names, `[constructor]entity`,
+     `[method]entity.move-by` (the first argument is `self`) and `[static]entity.spawn`.
+   - **Drops:** the drop callback runs when a component drops its last owned handle. It
+     also runs for handles still held when a component is unloaded: natively at once, in
+     browsers when the garbage collector finds them.
+   - **Ownership:** an owned handle given *to* the host, as an `own` parameter or a
+     `Runtime::call` result, is the host's from then on, so no drop callback runs for it.
+   - **Between components:** host handles pass between components as-is, because the type
+     is the same everywhere.
+   - **`Runtime::call`:** host handles can be passed in and returned.
+7. **Not yet supported:**
+   - resources defined by components as `Val`s in `Runtime::call`;
    - a component passing *its own* resources to a component it imports (that component
      can't name the type);
    - futures and streams;
@@ -92,6 +107,16 @@ A component that trapped is poisoned and can only be unloaded.
     `resource_drop` in the owner's store.
   - If a provider re-exports a third component's type, its `get_resource` is itself a
     proxy type. That maps back to the same key, so the type stays the same everywhere.
+- **Host resources** are also `host_dynamic(key)` types: `Keys` entries are either a
+  component's type or a host type with its drop callback.
+  - **Linking:** a host interface's resources are defined in the linker with a
+    destructor that calls the drop callback.
+  - **Values:** `to_wasmtime`/`from_wasmtime` take the store, and convert
+    `Val::Resource` to and from `ResourceDynamic`.
+  - **Between components:** `Mover` passes host handles across with the same key and
+    rep.
+  - **Unload:** each store counts the owned host handles it holds (`held`), so unloading
+    a component calls the drop callback for each one left.
 - Host functions convert to and from `crosscomponent::Val`. An error returned by a host
   function, or by a nested component, is carried through the guest's trap as the original
   `Error`, so the outermost caller sees `Error::Host(..)` and not a wrapped trap.
@@ -162,6 +187,19 @@ its canonical-ABI implementation and semantics instead of writing our own.
     by `disposeOwned`.
   - Dropping a handle in a consumer calls `W[Symbol.dispose]`, which calls
     `R[Symbol.dispose]` in the owner. That's deterministic, with no GC involved.
+- **Host resources** (`hostProto`, `hostClass`, `hostInstance` in `web.js`). Each host
+  resource type has one JS prototype per runtime, shared by every component, holding its
+  methods and `Symbol.dispose`.
+  - **Classes:** each component's import gets its own class, whose `Symbol.hasInstance`
+    checks the type key. Instances therefore pass jco's `instanceof` checks in any
+    component, and move between components untouched.
+  - **Instances:** a handle is an object carrying the rep. The value converters map WIT
+    handle types to host keys via `Types::handles`, which is built from the host's
+    definitions.
+  - **Drops:** jco disposes a handle when the guest drops it. Owned instances are also
+    registered with a `FinalizationRegistry`, so a component unloaded while holding them
+    still releases them, once they're collected. `web-test` checks this with
+    `--expose-gc`. An `own` parameter taken by the host unregisters the instance.
 - **Patching the generated JS** (`jsfix.rs`). When a provider returns a `list` of owned
   resources, jco's glue declares the per-element `var rscN`/`var handleN` inside the
   loop. The dispose closures all capture the last element, so all but one element leaked.
@@ -238,9 +276,9 @@ scenario runs on both backends.
 2. ✅ Web backend (jco transpiler in-process + preview2-shim), same scenarios in Chromium.
    Next: a feature to drop the transpiler for hosts that ship pre-transpiled components,
    and caching transpiled output.
-3. ✅ Resources across components (proxies natively, wrappers in browsers).
-   Next: resources defined by the host and resources as `Val`s, then typed bindings over
-   `Val` (a `bindgen!`-style macro from WIT).
+3. ✅ Resources across components (proxies natively, wrappers in browsers), and resources
+   defined by the host. Next: typed bindings over `Val` (a `bindgen!`-style macro from
+   WIT), and component-defined resources as `Val`s.
 4. ✅ Browser limits (metering and memory rewriting). Later: an optional worker-isolated
    runtime, for wall-clock timeouts.
 5. JS SDK (npm) wrapping the web backend.

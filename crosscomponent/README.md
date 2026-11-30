@@ -13,6 +13,16 @@ rt.host_func("game:api/log@1.0.0", "log", |args| {
 	Ok(vec![])
 })?;
 
+// Resource types your program defines: handles carry your own id (`rep`).
+let entity = rt.host_resource("game:api/world@1.0.0", "entity", |rep| despawn(rep))?;
+rt.host_func("game:api/world@1.0.0", "[constructor]entity", move |args| {
+	Ok(vec![entity.own(spawn(args[0].as_str().unwrap_or_default()))])
+})?;
+rt.host_func("game:api/world@1.0.0", "[method]entity.position", move |args| {
+	let id = args[0].as_resource(entity).ok_or("not an entity")?;
+	Ok(vec![Val::F32(position(id))])
+})?;
+
 let core = rt.load("core", &core_bytes).await?;     // exports game:mod/math
 let mod_ = rt.load("mod", &mod_bytes).await?;       // imports game:mod/math from `core`
 let out = rt.call(mod_, "game:mod/plugin", "on-tick", &[Val::F32(0.016)]).await?;

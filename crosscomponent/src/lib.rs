@@ -25,7 +25,7 @@ mod name;
 mod val;
 
 pub use name::InterfaceName;
-pub use val::Val;
+pub use val::{Resource, ResourceType, Val};
 
 use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
@@ -41,6 +41,41 @@ impl fmt::Display for ComponentId {
 
 /// A host function: takes the guest's arguments and returns its results.
 pub type HostFn = Arc<dyn Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
+
+/// Called with a host resource's `rep` when a component drops its last owned handle.
+pub(crate) type DropFn = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// Everything the host defines for components: functions and resource types, by interface.
+#[derive(Default)]
+pub(crate) struct HostDefs {
+	funcs: BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
+	resources: BTreeMap<InterfaceName, BTreeMap<String, ResourceType>>,
+}
+
+/// One host interface, as seen by an importing component.
+pub(crate) struct HostInterface<'a> {
+	funcs: Option<&'a BTreeMap<String, HostFn>>,
+	resources: Option<&'a BTreeMap<String, ResourceType>>,
+}
+
+impl HostDefs {
+	/// The host interface an import named `wanted` resolves to, if any.
+	pub(crate) fn interface(&self, wanted: &InterfaceName) -> Option<HostInterface<'_>> {
+		let funcs = self.funcs.iter().find(|(n, _)| wanted.accepts(n)).map(|(_, f)| f);
+		let resources = self.resources.iter().find(|(n, _)| wanted.accepts(n)).map(|(_, r)| r);
+		(funcs.is_some() || resources.is_some()).then_some(HostInterface { funcs, resources })
+	}
+}
+
+impl HostInterface<'_> {
+	pub(crate) fn func(&self, name: &str) -> Option<HostFn> {
+		self.funcs?.get(name).cloned()
+	}
+
+	pub(crate) fn resource(&self, name: &str) -> Option<ResourceType> {
+		self.resources?.get(name).copied()
+	}
+}
 
 /// Where a component's stdout or stderr goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,14 +125,14 @@ impl Default for Config {
 /// Not `Send` on any target, because in the browser it holds JavaScript objects.
 pub struct Runtime {
 	inner: backend::Runtime,
-	host: BTreeMap<InterfaceName, BTreeMap<String, HostFn>>,
+	host: HostDefs,
 	_not_send: PhantomData<*const ()>,
 }
 
 impl Runtime {
 	/// Creates a runtime. `config` is used by [`load`](Self::load).
 	pub fn new(config: Config) -> Result<Self, Error> {
-		Ok(Self { inner: backend::Runtime::new(config)?, host: BTreeMap::new(), _not_send: PhantomData })
+		Ok(Self { inner: backend::Runtime::new(config)?, host: HostDefs::default(), _not_send: PhantomData })
 	}
 
 	/// Defines function `func` of host interface `interface` (`ns:pkg/iface@version`).
@@ -110,8 +145,29 @@ impl Runtime {
 		f: impl Fn(&[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
 	) -> Result<&mut Self, Error> {
 		let name = InterfaceName::parse(interface)?;
-		self.host.entry(name).or_default().insert(func.to_string(), Arc::new(f));
+		self.host.funcs.entry(name).or_default().insert(func.to_string(), Arc::new(f));
 		Ok(self)
+	}
+
+	/// Defines resource type `name` of host interface `interface`. Its functions are
+	/// ordinary [`host_func`](Self::host_func)s, named as in WIT: `[constructor]name`,
+	/// `[method]name.method` (the first argument is the borrowed `self`) and
+	/// `[static]name.function`.
+	///
+	/// Handles are [`Val::Resource`]s carrying a `rep` the host chooses, typically an id or
+	/// an index into its own table: create them with [`ResourceType::own`]. `drop` is called
+	/// with the `rep` when a component drops its owned handle, or is unloaded while holding
+	/// it (natively at once; in browsers when the garbage collector notices).
+	pub fn host_resource(
+		&mut self,
+		interface: &str,
+		name: &str,
+		drop: impl Fn(u32) + Send + Sync + 'static,
+	) -> Result<ResourceType, Error> {
+		let iface = InterfaceName::parse(interface)?;
+		let ty = self.inner.define_resource(Arc::new(drop));
+		self.host.resources.entry(iface).or_default().insert(name.to_string(), ty);
+		Ok(ty)
 	}
 
 	/// Loads, links and instantiates a component with the runtime's [`Config`]. Its exported

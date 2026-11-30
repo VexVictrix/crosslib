@@ -24,7 +24,7 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}/web-test/index.html`;
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ args: ["--js-flags=--expose-gc"] });
 const page = await browser.newPage();
 page.on("console", (m) => process.env.VERBOSE && console.log(`[console.${m.type()}] ${m.text()}`));
 page.on("pageerror", (e) => console.log(`[pageerror] ${e}`));

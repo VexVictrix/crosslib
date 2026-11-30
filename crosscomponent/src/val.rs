@@ -1,6 +1,7 @@
 /// A component-model value, as passed to and returned from component and host functions.
 ///
-/// Resources, futures and streams aren't supported yet.
+/// Resources defined by the host are [`Val::Resource`]. Resources defined by components,
+/// futures and streams can't be values yet.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
 	Bool(bool),
@@ -26,6 +27,59 @@ pub enum Val {
 	Result(Result<Option<Box<Val>>, Option<Box<Val>>>),
 	/// The names of the flags that are set.
 	Flags(Vec<String>),
+	/// A handle to a resource defined by the host (see [`crate::Runtime::host_resource`]).
+	Resource(Resource),
+}
+
+/// A resource type defined by the host with [`crate::Runtime::host_resource`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResourceType(pub(crate) u32);
+
+impl ResourceType {
+	/// An owned handle to the host's resource `rep`: return it from a constructor or any
+	/// host function that gives a component a new resource. When the component drops it,
+	/// the type's drop callback is called with `rep`.
+	pub fn own(self, rep: u32) -> Val {
+		Val::Resource(Resource { ty: self, rep, owned: true })
+	}
+
+	/// A borrowed handle to the host's resource `rep`, for passing to a component function
+	/// that takes `borrow<T>`.
+	pub fn borrow(self, rep: u32) -> Val {
+		Val::Resource(Resource { ty: self, rep, owned: false })
+	}
+}
+
+/// A handle to a host-defined resource: the host's own `rep` (an id or index the host
+/// chose), its type, and whether the handle is owned or borrowed.
+///
+/// An owned handle passed *to* the host (an `own<T>` parameter, or a result of
+/// [`crate::Runtime::call`]) belongs to the host from then on: the drop callback is not
+/// called for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Resource {
+	pub(crate) ty: ResourceType,
+	pub(crate) rep: u32,
+	pub(crate) owned: bool,
+}
+
+impl Resource {
+	pub fn ty(self) -> ResourceType {
+		self.ty
+	}
+
+	pub fn rep(self) -> u32 {
+		self.rep
+	}
+
+	pub fn is_owned(self) -> bool {
+		self.owned
+	}
+
+	/// A borrowed handle to the same resource.
+	pub fn borrow(self) -> Resource {
+		Resource { owned: false, ..self }
+	}
 }
 
 impl Val {
@@ -33,6 +87,14 @@ impl Val {
 	pub fn field(&self, name: &str) -> Option<&Val> {
 		match self {
 			Val::Record(fields) => fields.iter().find(|(n, _)| n == name).map(|(_, v)| v),
+			_ => None,
+		}
+	}
+
+	/// The `rep` of a handle to a resource of type `ty`.
+	pub fn as_resource(&self, ty: ResourceType) -> Option<u32> {
+		match self {
+			Val::Resource(r) if r.ty == ty => Some(r.rep),
 			_ => None,
 		}
 	}

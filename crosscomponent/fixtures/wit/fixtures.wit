@@ -90,3 +90,40 @@ world relay-user {
   import relay;
   export app;
 }
+
+/// Provided by the host: a resource type the host defines.
+interface game {
+  resource entity {
+    constructor(name: string);
+    name: func() -> string;
+    /// Moves the entity and returns its new position.
+    move-by: func(dx: s32) -> s32;
+    spawn: static func(x: s32) -> entity;
+  }
+  /// Gives the entity back to the host.
+  despawn: func(e: entity);
+  /// Entities alive in the host.
+  count: func() -> u32;
+}
+
+/// Exported by `host-mod`.
+interface keeper {
+  use game.{entity};
+  /// Spawns `n` entities and keeps them.
+  keep: func(n: u32);
+  /// A new entity, handed to the caller.
+  handoff: func() -> entity;
+  inspect: func(e: borrow<entity>) -> string;
+}
+
+world host-mod {
+  import game;
+  export app;
+  export keeper;
+}
+
+world host-mod-user {
+  import game;
+  import keeper;
+  export app;
+}

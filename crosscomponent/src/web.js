@@ -325,3 +325,76 @@ export function hostError(message) {
 	err.crosscomponentHost = true;
 	return err;
 }
+
+// ---- Resources defined by the host ----
+//
+// Each host resource type has one prototype per runtime (`hostProto`), shared by every
+// component, holding its methods and dispose. An instance carries the host's `rep`. Each
+// component gets its own class (`hostClass`) whose `instanceof` checks the type key, so
+// instances pass jco's checks in any component. Owned instances are registered with a
+// FinalizationRegistry, so the host still hears about handles that are never dropped
+// explicitly (e.g. held by a component that was unloaded).
+
+const HOST_KEY = Symbol("crosscomponent.key");
+const HOST_REP = Symbol("crosscomponent.rep");
+const HOST_DONE = Symbol("crosscomponent.done");
+const hostFinalizer = new FinalizationRegistry(({ drop, rep }) => drop(rep));
+
+function release(o) {
+	if (o[HOST_DONE]) return false;
+	o[HOST_DONE] = true;
+	hostFinalizer.unregister(o);
+	return true;
+}
+
+export function hostProto(drop) {
+	const proto = {};
+	Object.defineProperty(proto, symbolDispose, {
+		value() {
+			if (this[HOST_REP] !== undefined && release(this)) drop(this[HOST_REP]);
+		},
+	});
+	Object.defineProperty(proto, HOST_DONE, { value: false, writable: true });
+	return proto;
+}
+
+/** A component's class for a host resource type. `ctor` is variadic, or undefined. */
+export function hostClass(proto, key, ctor) {
+	const L = function (...args) {
+		if (!ctor) throw new TypeError("this resource has no constructor");
+		return ctor(...args);
+	};
+	L.prototype = proto;
+	Object.defineProperty(L, Symbol.hasInstance, { value: (o) => o != null && o[HOST_KEY] === key });
+	return L;
+}
+
+/** Adds method `name` to a host resource prototype; `f` receives `[this, ...args]`. */
+export function addMethod(proto, name, f) {
+	if (Object.prototype.hasOwnProperty.call(proto, name)) return;
+	Object.defineProperty(proto, name, {
+		value(...args) {
+			return f([this, ...args]);
+		},
+	});
+}
+
+/** A handle object for the host's resource `rep`. Owned handles get a finalizer. */
+export function hostInstance(proto, key, rep, owned, drop) {
+	const o = Object.create(proto);
+	Object.defineProperty(o, HOST_KEY, { value: key });
+	Object.defineProperty(o, HOST_REP, { value: rep });
+	Object.defineProperty(o, HOST_DONE, { value: !owned, writable: true });
+	if (owned) hostFinalizer.register(o, { drop, rep }, o);
+	return o;
+}
+
+/**
+ * The `rep` of host resource handle `o` of type `key`, or undefined. `take` marks the
+ * handle as handed back to the host (an `own` parameter), so it is never dropped for it.
+ */
+export function hostRep(o, key, take) {
+	if (o == null || typeof o !== "object" || o[HOST_KEY] !== key) return undefined;
+	if (take) release(o);
+	return o[HOST_REP];
+}
