@@ -89,7 +89,9 @@ export declare class Runtime {
 	 * Defines function `name` of host interface `iface` (`""` for functions a world imports at
 	 * the top level). Resource functions use their WIT names: `"[constructor]entity"`,
 	 * `"[method]entity.move-by"` (the handle comes first), `"[static]entity.spawn"`.
-	 * What `fn` throws fails the component's call with a `"Host"` error.
+	 * What `fn` throws fails the component's call with a `"Host"` error. Component-defined
+	 * resources arrive as their owners' objects (as `call` returns them): owned ones are
+	 * yours, and borrowed ones are only valid during the call.
 	 */
 	hostFunc(iface: string, name: string, fn: (...args: any[]) => any): this;
 	/** Defines resource type `name` of host interface `iface`; `drop(rep)` runs when a component drops its handle. */

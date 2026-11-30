@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Fixture name -> component bytes (see fixtures/).
 pub type Fixtures = HashMap<&'static str, Vec<u8>>;
-pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user", "toplevel", "sleeper"];
+pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user", "toplevel", "sleeper", "registry_user"];
 
 macro_rules! ensure {
 	($cond:expr, $($msg:tt)+) => {
@@ -44,6 +44,7 @@ fixture_bindings!(provider_world, "provider");
 fixture_bindings!(host_mod_world, "host-mod");
 fixture_bindings!(counter_world, "counter-provider");
 fixture_bindings!(toplevel_world, "toplevel");
+fixture_bindings!(registry_world, "registry-user");
 
 fn capture() -> Config {
 	Config { stdout: Output::Capture, stderr: Output::Capture, ..Config::default() }
@@ -456,6 +457,101 @@ pub async fn component_resources_as_vals(f: &Fixtures) -> Result {
 	Ok(())
 }
 
+thread_local! {
+	/// What the `registry` host interface holds. A thread-local because `Val` isn't `Send`,
+	/// so it can't go in a host function's captured state; host functions run on the
+	/// thread that called into the runtime.
+	static REGISTRY: std::cell::RefCell<Vec<Val>> = const { std::cell::RefCell::new(Vec::new()) };
+	static PEEKED: std::cell::RefCell<Option<Val>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Component-defined resources as host function values: a component gives the host its
+/// counters (owned by a third component), the host gives one back, keeps the other past
+/// the component's unload, and uses it with the owner.
+pub async fn component_resources_in_host_functions(f: &Fixtures) -> Result {
+	let mut rt = runtime(false);
+	let registry = "test:fixtures/registry@0.1.0";
+	ok!(rt.host_func(registry, "deposit", |args| match args {
+		[Val::Resource(r)] if r.is_owned() && r.is_component_defined() => {
+			Ok(vec![Val::U32(REGISTRY.with(|h| {
+				h.borrow_mut().push(Val::Resource(r.clone()));
+				h.borrow().len() as u32
+			}))])
+		}
+		other => Err(format!("deposit {other:?}")),
+	}));
+	ok!(rt.host_func(registry, "withdraw", |_| {
+		Ok(vec![Val::Option(REGISTRY.with(|h| h.borrow_mut().pop()).map(Box::new))])
+	}));
+	ok!(rt.host_func(registry, "peek", |args| match args {
+		[Val::Resource(r)] if !r.is_owned() => {
+			PEEKED.with(|p| *p.borrow_mut() = Some(Val::Resource(r.clone())));
+			Ok(vec![Val::Bool(r.is_component_defined())])
+		}
+		other => Err(format!("peek {other:?}")),
+	}));
+	REGISTRY.with(|h| h.borrow_mut().clear());
+
+	let p = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	let u = ok!(rt.load("registry-user", &f["registry_user"]).await);
+	let out = ok!(rt.call(u, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("held=1,2 seen=true back=Some(10)")], "run {out:?}");
+	ensure!(live_count(&mut rt, p).await? == 1, "only the host's counter is left");
+
+	// A borrow only lasts for the host call.
+	let peeked = PEEKED.with(|p| p.borrow_mut().take());
+	let Some(Val::Resource(peeked)) = peeked else { return Err(format!("peeked {peeked:?}")) };
+	let err = rt.call(p, "test:fixtures/counters", "[method]counter.get", &[Val::Resource(peeked)]).await.err();
+	ensure!(matches!(err, Some(Error::Type(_))), "borrow used after the call: {err:?}");
+
+	// The host's counter outlives the component that gave it, and works with its owner.
+	ok!(rt.unload(u));
+	ensure!(live_count(&mut rt, p).await? == 1, "after unloading the user");
+	let held = REGISTRY.with(|h| h.borrow().first().cloned());
+	let Some(Val::Resource(held)) = held else { return Err(format!("held {held:?}")) };
+	let out = ok!(rt.call(p, "test:fixtures/counters", "[method]counter.get", &[Val::Resource(held.borrow())]).await);
+	ensure!(out == [Val::U32(6)], "get {out:?}");
+	drop(held);
+	REGISTRY.with(|h| h.borrow_mut().clear());
+	ensure!(live_count(&mut rt, p).await? == 0, "dropped by the host");
+
+	// The same through typed bindings.
+	use registry_world::test::fixtures::{counters::Counter, registry};
+	thread_local! {
+		static TYPED: std::cell::RefCell<Vec<Counter>> = const { std::cell::RefCell::new(Vec::new()) };
+	}
+	struct Registry;
+	impl registry::Host for Registry {
+		fn deposit(&self, c: Counter) -> std::result::Result<u32, String> {
+			Ok(TYPED.with(|h| {
+				h.borrow_mut().push(c);
+				h.borrow().len() as u32
+			}))
+		}
+		fn withdraw(&self) -> std::result::Result<Option<Counter>, String> {
+			Ok(TYPED.with(|h| h.borrow_mut().pop()))
+		}
+		fn peek(&self, c: &Counter) -> std::result::Result<bool, String> {
+			Ok(c.rep() != 0)
+		}
+	}
+	let mut rt = runtime(false);
+	ok!(registry::add_to_runtime(&mut rt, Arc::new(Registry)));
+	let p = ok!(rt.load("counter-provider", &f["counter_provider"]).await);
+	let u = ok!(rt.load("registry-user", &f["registry_user"]).await);
+	let out = ok!(rt.call(u, "test:fixtures/app", "run", &[]).await);
+	ensure!(out == [Val::from("held=1,2 seen=true back=Some(10)")], "typed run {out:?}");
+	use counter_world::test::fixtures::counters as provider;
+	let counters = provider::Exports::from(p);
+	// Each world's bindings have their own handle struct; they wrap the same handle.
+	let held = TYPED.with(|h| h.borrow_mut().pop()).map(|c| provider::Counter(c.0));
+	let Some(held) = held else { return Err("typed: nothing held".into()) };
+	ensure!(ok!(counters.counter_get(&mut rt, &held).await) == 6, "typed get");
+	drop(held);
+	ensure!(live_count(&mut rt, p).await? == 0, "typed: dropped by the host");
+	Ok(())
+}
+
 /// Loading the same bytes again reuses the compiled (natively) or transpiled (browser)
 /// component. Instances must still be separate: their own state, and a trap in one
 /// doesn't stop the other.
@@ -658,5 +754,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("inspect_and_permissions", inspect_and_permissions(f).await),
 		("load_order_and_reload", load_order_and_reload(f).await),
 		("timeout", timeout(f).await),
+		("component_resources_in_host_functions", component_resources_in_host_functions(f).await),
 	]
 }

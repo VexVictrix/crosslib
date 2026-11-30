@@ -3,16 +3,18 @@
 <title>crosscomponent web tests</title>
 <pre id="out">running…</pre>
 <script type="module">
-	import init, { run_tests, bench, set_jco_runtime_url } from "./pkg/web_test.js";
 	const out = document.getElementById("out");
 	try {
+		const params = new URLSearchParams(location.search);
+		// ?lean: the build without the transpiler, on pre-transpiled fixtures.
+		const { default: init, run_tests, bench, set_jco_runtime_url } = await import(params.has("lean") ? "./pkg-lean/web_test.js" : "./pkg/web_test.js");
 		await init();
 		const shim = new URL("./vendor/preview2-shim/dist/browser/index.js", location.href).href;
-		const params = new URLSearchParams(location.search);
 		const runtime = params.has("runtime") ? new URL("./vendor/jco-cm-runtime/dist/", location.href).href : undefined;
 		set_jco_runtime_url(runtime);
 		const fixtures = "../fixtures/target/wasm32-wasip2/release/";
-		const report = params.has("bench") ? `ok bench: ${await bench(fixtures, shim)}` : await run_tests(fixtures, shim);
+		const pretranspiled = "../fixtures/target/pretranspiled/";
+		const report = params.has("bench") ? `ok bench: ${await bench(fixtures, shim)}` : await run_tests(fixtures, pretranspiled, shim);
 		out.textContent = report;
 		window.testReport = report;
 	} catch (e) {

@@ -442,6 +442,9 @@ impl Runtime {
 		linker.allow_shadowing(false);
 
 		let mut deps = Vec::new();
+		// The component's view of each imported resource type -> the key it was linked to,
+		// so types an interface `use`s from another import link to the same key.
+		let mut linked: Vec<(ResourceType, u32)> = Vec::new();
 		for (import, item) in ty.imports(&self.engine) {
 			if import.starts_with("wasi:") {
 				continue;
@@ -458,7 +461,7 @@ impl Runtime {
 					let keys = self.keys.clone();
 					linker
 						.root()
-						.func_new(import, move |mut store, _ty, args, results| call_host(&f, &mut store, &keys, args, results))
+						.func_new(import, move |mut store, _ty, args, results| call_host(&f, &mut store, id, &keys, args, results))
 						.map_err(|e| Error::Invalid(e.to_string()))?;
 					continue;
 				}
@@ -474,8 +477,14 @@ impl Runtime {
 						|| Error::UnresolvedImport { component: name.to_string(), import: format!("{import}#{fname}") };
 					match export.ty {
 						ComponentItem::ComponentFunc(_) => {}
-						ComponentItem::Resource(_) => {
-							let key = iface.resource(fname).ok_or_else(missing)?.0;
+						ComponentItem::Resource(rt) => {
+							// The host's own type, or one `use`d from another import (a
+							// component's resource, linked earlier).
+							let key = match iface.resource(fname) {
+								Some(t) => t.0,
+								None => linked.iter().find(|(t, _)| *t == rt).ok_or_else(missing)?.1,
+							};
+							linked.push((rt, key));
 							li.resource(fname, ResourceType::host_dynamic(key), self.keys.dtor(key))
 								.map_err(|e| Error::Invalid(e.to_string()))?;
 							continue;
@@ -485,7 +494,7 @@ impl Runtime {
 					}
 					let f = iface.func(fname).ok_or_else(missing)?;
 					let keys = self.keys.clone();
-					li.func_new(fname, move |mut store, _ty, args, results| call_host(&f, &mut store, &keys, args, results))
+					li.func_new(fname, move |mut store, _ty, args, results| call_host(&f, &mut store, id, &keys, args, results))
 						.map_err(|e| Error::Invalid(e.to_string()))?;
 				}
 				continue;
@@ -509,9 +518,10 @@ impl Runtime {
 				let index = slot.instance.get_export_index(&mut slot.store, Some(&iface_idx), fname).ok_or_else(missing)?;
 				match export.ty {
 					ComponentItem::ComponentFunc(_) => {}
-					ComponentItem::Resource(_) => {
+					ComponentItem::Resource(rt) => {
 						// The provider's resource type (a proxy type, if it is a third component's).
 						let key = self.keys.key_for(slot.instance.get_resource(&mut slot.store, index).ok_or_else(missing)?);
+						linked.push((rt, key));
 						li.resource(fname, ResourceType::host_dynamic(key), self.keys.dtor(key))
 							.map_err(|e| Error::Invalid(e.to_string()))?;
 						continue;
@@ -602,7 +612,7 @@ impl Runtime {
 		if ty.params().len() != args.len() {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", ty.params().len(), args.len())));
 		}
-		let mut conv = Conv { keys: &self.keys, component: Some((id, &c.slot, &c.name)), temps: Vec::new() };
+		let mut conv = Conv::new(&self.keys, id, Some((&c.slot, &c.name)));
 		let args = args.iter().map(|v| conv.lower(v, &mut slot.store)).collect::<Result<Vec<_>, _>>();
 		let mut results = vec![WVal::Bool(false); ty.results().len()];
 		let called = args.and_then(|args| slot.call(f, &args, &mut results));
@@ -635,6 +645,9 @@ impl Runtime {
 
 	/// Compiles `bytes`, or reuses the compiled component for the same bytes.
 	fn compile(&mut self, name: &str, bytes: &[u8]) -> Result<Component, Error> {
+		if crate::pretranspiled::is(bytes) {
+			return Err(Error::Invalid(format!("{name}: pre-transpiled for browsers; natively, load the component itself")));
+		}
 		let key = crate::sha256_hex(bytes);
 		if let Some((_, c)) = self.compiled.iter().find(|(k, _)| *k == key) {
 			return Ok(c.clone());
@@ -741,15 +754,18 @@ fn output(wasi: &mut wasmtime_wasi::WasiCtxBuilder, out: Output, stderr: bool) -
 	}
 }
 
+/// Calls host function `f` for component `id`, whose store is `store`.
 fn call_host(
 	f: &HostFn,
 	store: &mut wasmtime::StoreContextMut<'_, Host>,
+	id: ComponentId,
 	keys: &Keys,
 	args: &[WVal],
 	results: &mut [WVal],
 ) -> wasmtime::Result<()> {
+	let mut conv = Conv::new(keys, id, None);
 	let mut run = || -> Result<(), Error> {
-		let mut conv = Conv { keys, component: None, temps: Vec::new() };
+		let conv = &mut conv;
 		let args = args.iter().map(|v| conv.lift(v.clone(), &mut *store)).collect::<Result<Vec<_>, _>>()?;
 		let out = f(&args).map_err(Error::Host)?;
 		if out.len() != results.len() {
@@ -760,7 +776,12 @@ fn call_host(
 		}
 		Ok(())
 	};
-	run().map_err(wasmtime::Error::new)
+	let r = run();
+	// Borrowed handles only last for the call.
+	for held in conv.lent {
+		held.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+	}
+	r.map_err(wasmtime::Error::new)
 }
 
 /// Maps an error from inside a guest call. Errors raised by our own host functions (and by
@@ -783,17 +804,26 @@ fn guest_error(name: &str, e: wasmtime::Error) -> Error {
 	}
 }
 
-/// Converts values between `Val` and one component's store.
+/// Converts values between `Val` and one component's store: for `Runtime::call`, or for a
+/// host function the component calls.
 struct Conv<'a> {
 	keys: &'a Keys,
-	/// The component, when converting for `Runtime::call`: component-defined resources can
-	/// then move between it and the host. (Host functions can't take them yet.)
-	component: Option<(ComponentId, &'a SharedSlot, &'a str)>,
+	/// The component whose store the values are in.
+	id: ComponentId,
+	/// Its slot and name, when converting for `Runtime::call`: its own resources can then
+	/// move to the host. (A component can only pass a host function resources it imports.)
+	slot: Option<(&'a SharedSlot, &'a str)>,
 	/// Temporary proxies lent as `borrow`s, removed after the call.
 	temps: Vec<u32>,
+	/// Borrowed handles given to a host function, emptied when it returns.
+	lent: Vec<HeldRef>,
 }
 
-impl Conv<'_> {
+impl<'a> Conv<'a> {
+	fn new(keys: &'a Keys, id: ComponentId, slot: Option<(&'a SharedSlot, &'a str)>) -> Self {
+		Conv { keys, id, slot, temps: Vec::new(), lent: Vec::new() }
+	}
+
 	fn lower(&mut self, v: &Val, store: &mut impl AsContextMut<Data = Host>) -> Result<WVal, Error> {
 		let mut list = |xs: &[Val], store: &mut _| xs.iter().map(|x| self.lower(x, store)).collect::<Result<Vec<_>, _>>();
 		Ok(match v {
@@ -841,14 +871,11 @@ impl Conv<'_> {
 			};
 			return d.try_into_resource_any(store).map_err(|e| Error::Type(e.to_string()));
 		};
-		let (id, ..) = self.component.ok_or_else(|| {
-			Error::Unsupported("component-defined resources as host function values".into())
-		})?;
 		let mut slot = held.0.lock().unwrap();
 		let handle = if r.owned { slot.take() } else { slot.clone() };
-		let handle = handle.ok_or_else(|| Error::Type(format!("{r:?} was already given away")))?;
+		let handle = handle.ok_or_else(|| Error::Type(format!("{r:?} was given away, or was a borrow that ended")))?;
 		drop(slot);
-		if handle.owner == id {
+		if handle.owner == self.id {
 			return Ok(handle.resource);
 		}
 		let rep = store.as_context_mut().data_mut().insert_proxy(handle);
@@ -914,23 +941,34 @@ impl Conv<'_> {
 			}
 			return Ok(Resource::host(crate::ResourceType(key), d.rep(), d.owned()));
 		}
-		let (id, slot, name) = self.component.ok_or_else(|| {
-			Error::Unsupported("component-defined resources as host function values".into())
-		})?;
-		let handle = if let Some(key) = self.keys.proxy_key(ty) {
+		let (handle, owned) = if let Some(key) = self.keys.proxy_key(ty) {
 			// A resource of another component, which this one held through a proxy.
 			let d = ResourceDynamic::try_from_resource_any(r, &mut *store).map_err(|e| Error::Trap(e.to_string()))?;
-			if !d.owned() {
+			if !d.owned() && self.slot.is_some() {
 				return Err(Error::Type("a component returned a borrowed handle".into()));
 			}
-			let h = store.as_context_mut().data_mut().proxies.remove(&d.rep());
-			h.filter(|h| h.key == key).ok_or_else(|| Error::Trap(format!("unknown resource handle {}", d.rep())))?
+			let mut store = store.as_context_mut();
+			let proxies = &mut store.data_mut().proxies;
+			let h = if d.owned() { proxies.remove(&d.rep()) } else { proxies.get(&d.rep()).cloned() };
+			let h = h.filter(|h| h.key == key).ok_or_else(|| Error::Trap(format!("unknown resource handle {}", d.rep())))?;
+			(h, d.owned())
 		} else {
-			// One of the component's own resources.
-			Handle { owner: id, slot: slot.clone(), name: name.to_string(), resource: r, key: self.keys.key_for(ty) }
+			// One of the component's own resources, returned by `Runtime::call`.
+			let (slot, name) = self.slot.ok_or_else(|| {
+				Error::Unsupported("a component passing its own resources to a host function".into())
+			})?;
+			let key = self.keys.key_for(ty);
+			(Handle { owner: self.id, slot: slot.clone(), name: name.to_string(), resource: r, key }, true)
 		};
-		let key = handle.key;
-		Ok(Resource::held(crate::ResourceType(key), Arc::new(Held(Mutex::new(Some(handle))))))
+		let ty = crate::ResourceType(handle.key);
+		let held = Arc::new(Held(Mutex::new(Some(handle))));
+		let r = Resource::held(ty, held.clone());
+		if owned {
+			return Ok(r);
+		}
+		// Lent to a host function for the duration of the call (see `call_host`).
+		self.lent.push(held);
+		Ok(r.borrow())
 	}
 }
 

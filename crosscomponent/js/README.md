@@ -57,13 +57,17 @@ Arguments are checked against the function's types. Failures throw an `Error` wi
 - **Resources:**
   - **Defined by your page:** handles are made with `ResourceType.own(rep)`, and read with
     `repOf(handle)`.
-  - **Defined by components:** you get the component's objects. Pass them back to any
-    component, or release them with `obj[Symbol.dispose]()`.
+  - **Defined by components:** you get the component's objects, from `call` and as
+    arguments of host functions. Pass them back to any component (or return them from a
+    host function), or release them with `obj[Symbol.dispose]()`. A borrowed one passed
+    to a host function is only valid during that call.
 - **WASI** comes from `@bytecodealliance/preview2-shim` 0.32, loaded from jsDelivr by default.
   Point `setWasiShimUrl(url)` at a self-hosted copy of its `dist/browser/index.js` for
   offline use or a strict CSP.
 - **Caching:** transpiled components are cached in memory and in IndexedDB
   (`setPersistentCache(false)` turns that off).
+- **Pre-transpiled components** (made with the `crosscomponent-transpile` crate) load
+  like components, without transpiling in the page.
 - **Concurrency:** operations run one at a time. A synchronous method called while one is
   running throws `"Busy"`.
 

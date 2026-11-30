@@ -466,14 +466,15 @@ const GUEST_KEYS = new WeakMap();
 let nextGuestKey = 0x40000000;
 
 /**
- * For a resource object a component returned to the host: `{ obj, key }` with the owner's
- * object and the key of its type, or undefined if `v` isn't a component's resource.
+ * For a resource object a component gave the host: `{ obj, key }` with the owner's object
+ * and the key of its type, or undefined if `v` isn't a component's resource. `escape`: the
+ * component gave it away (so unloading it doesn't dispose it), rather than lending it.
  */
-export function heldResource(v) {
+export function heldResource(v, escape) {
 	if (v === null || typeof v !== "object") return undefined;
 	const real = REAL.get(v);
 	if (real !== undefined) {
-		ESCAPED.add(v);
+		if (escape) ESCAPED.add(v);
 		v = real;
 	}
 	const cls = v.constructor;
@@ -571,16 +572,22 @@ export async function cachePut(key, source, imports, core) {
 // ---- For the JS SDK ----
 
 /**
- * A host function written in JavaScript, as a component's import: what it throws (other
- * than a `ComponentError`-style `{ payload }`, which is a result's err) fails the call as a
- * host error. `owned` lists `[index, key]` of the parameters that are owned host handles.
+ * A host function written in JavaScript, as an import of the component whose state is
+ * `state`: what it throws (other than a `ComponentError`-style `{ payload }`, which is a
+ * result's err) fails the call as a host error. `owned` lists `[index, key]` of the
+ * parameters that are owned host handles, and `escaping` the indices of those that can
+ * hold owned handles to component-defined resources.
+ *
+ * The function sees component-defined resources as their owners' objects, as `call_js`
+ * returns them, and what it returns is expressed for the component.
  */
-export function hostJs(f, owned) {
+export function hostJs(f, owned, escaping, state) {
 	return function (...args) {
 		// Owned host handles passed to the host are the host's now (see `owned_handles`).
 		for (const [i, key] of owned) hostRep(args[i], key, true);
+		args = args.map((x, i) => canonical(x, escaping.includes(i)));
 		try {
-			return f.apply(this, args);
+			return express(f.apply(this, args), state, true);
 		} catch (e) {
 			if (e && typeof e === "object" && Object.prototype.hasOwnProperty.call(e, "payload")) throw e;
 			throw hostError(e instanceof Error ? e.message : String(e));
@@ -603,17 +610,25 @@ export function expressArgs(args, state) {
  * objects (marked escaped, so unloading the component doesn't dispose them).
  */
 export function canonicalDeep(v) {
+	return canonical(v, true);
+}
+
+/**
+ * `v` with a component's wrappers replaced by the owners' objects. `escape`: the component
+ * gave them away (see `ESCAPED`), rather than lending them.
+ */
+function canonical(v, escape) {
 	if (v === null || typeof v !== "object") return v;
 	const real = REAL.get(v);
 	if (real !== undefined) {
-		ESCAPED.add(v);
+		if (escape) ESCAPED.add(v);
 		return real;
 	}
-	if (Array.isArray(v)) return v.map(canonicalDeep);
+	if (Array.isArray(v)) return v.map((x) => canonical(x, escape));
 	if (ArrayBuffer.isView(v)) return v;
 	if (isPlainObject(v)) {
 		const out = {};
-		for (const [k, x] of Object.entries(v)) out[k] = canonicalDeep(x);
+		for (const [k, x] of Object.entries(v)) out[k] = canonical(x, escape);
 		return out;
 	}
 	return v;

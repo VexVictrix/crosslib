@@ -5,11 +5,19 @@ authors = ["VexVictrix <vexvictrix@gmail.com>"]
 description = "Load and dynamically link WebAssembly components, with one API on native platforms and WebAssembly."
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/VexVictrix/crosslib"
+readme = "README.md"
+keywords = ["wasm", "component-model", "wasi", "plugins", "sandbox"]
+categories = ["wasm", "api-bindings"]
 
 [features]
-default = ["bindgen"]
+default = ["bindgen", "transpiler"]
 # The `bindgen!` macro: typed bindings generated from WIT.
 bindgen = ["dep:crosscomponent-macro"]
+# Browsers: transpile components in-process (crosscomponent-transpile, jco's Rust core: most
+# of the browser build's size). Without it, browsers only load components pre-transpiled
+# ahead of time with crosscomponent-transpile. No effect natively.
+transpiler = ["dep:crosscomponent-transpile"]
 
 [dependencies]
 # Cache keys: the SHA-256 of a component's bytes (components are untrusted).
@@ -17,7 +25,7 @@ sha2 = "0.10"
 # Reading a component's WIT (`inspect`, and value conversion in browsers). The same
 # version js-component-bindgen uses.
 wit-parser = { version = "0.259", default-features = false, features = ["decoding"] }
-crosscomponent-macro = { path = "macro", optional = true }
+crosscomponent-macro = { path = "macro", version = "0.1.0", optional = true }
 # Rewriting core modules to enforce limits on engines without them (browsers).
 wasm-encoder = { version = "0.263", default-features = false, features = ["std", "wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features"] }
@@ -29,8 +37,8 @@ wasmtime-wasi = "51"
 tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
-# The Rust core of jco: transpiles components to JavaScript + core modules in-process.
-js-component-bindgen = { version = "2.20", default-features = false, features = ["transpile-bindgen", "wit-parser-259", "external-runtime"] }
+# Transpiles components to JavaScript + core modules in-process (feature `transpiler`).
+crosscomponent-transpile = { path = "transpile", version = "0.1.0", optional = true }
 heck = "0.5"
 js-sys = "0.3"
 wasm-bindgen = "0.2"
@@ -39,3 +47,7 @@ wasm-bindgen-futures = "0.4"
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
 futures-lite = "2.6.1"
 wat = "1"
+
+[package.metadata.docs.rs]
+# Document the browser API too (`call_js`, `JsHandles`, ...).
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]

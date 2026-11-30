@@ -91,6 +91,23 @@ world relay-user {
   export app;
 }
 
+/// Provided by the host: keeps `counter`s, a resource that a component defines.
+interface registry {
+  use counters.{counter};
+  /// The host takes `c`; returns how many counters it holds.
+  deposit: func(c: counter) -> u32;
+  /// Gives back the counter deposited last, if any.
+  withdraw: func() -> option<counter>;
+  /// Shows the host a counter for the duration of the call; returns whether it saw one.
+  peek: func(c: borrow<counter>) -> bool;
+}
+
+world registry-user {
+  import counters;
+  import registry;
+  export app;
+}
+
 /// Provided by the host: a resource type the host defines.
 interface game {
   resource entity {

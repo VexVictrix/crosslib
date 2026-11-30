@@ -57,11 +57,13 @@ impl ResourceType {
 /// - **Defined by the host:** `rep` is the host's own id for it. An owned handle passed
 ///   *to* the host (an `own<T>` parameter, or a result of [`crate::Runtime::call`])
 ///   belongs to the host from then on, so the drop callback is not called for it.
-/// - **Defined by a component**, received from [`crate::Runtime::call`]: the host owns
-///   it, and `rep` is an id the runtime assigned. Pass it back as `own<T>` to give it away
-///   (later uses fail), or [`borrow`](Self::borrow) it to lend it. It works with the owner
-///   and with any component that imports the type. Clones share the one resource, which
-///   is dropped in its owner when the last clone is dropped.
+/// - **Defined by a component**, received from [`crate::Runtime::call`] or as an `own<T>`
+///   parameter of a host function: the host owns it, and `rep` is an id the runtime
+///   assigned. Pass it back as `own<T>` (a call argument, or a host function's result) to
+///   give it away (later uses fail), or [`borrow`](Self::borrow) it to lend it. It works
+///   with the owner and with any component that imports the type. Clones share the one
+///   resource, which is dropped in its owner when the last clone is dropped. A
+///   `borrow<T>` parameter of a host function is only valid until the function returns.
 ///
 /// Not `Send` on any target, because in the browser it can hold a JavaScript object.
 #[derive(Clone)]

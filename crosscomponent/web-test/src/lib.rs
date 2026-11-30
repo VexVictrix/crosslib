@@ -52,6 +52,7 @@ pub fn set_jco_runtime_url(url: Option<String>) {
 /// Browser only: a component loaded earlier comes back from IndexedDB once the in-memory
 /// cache is gone (as in a new page visit), and is transpiled again when the persistent
 /// cache is off.
+#[cfg(feature = "transpiler")]
 async fn persistent_transpile_cache(f: &scenarios::Fixtures) -> Result<(), String> {
 	use crosscomponent::{Config, Runtime, __clear_memory_cache as clear, __transpile_stats as stats};
 	async fn load(f: &scenarios::Fixtures) -> Result<(), String> {
@@ -115,26 +116,74 @@ pub async fn bench(fixtures_url: String, shim_url: String) -> String {
 	format!("load: first {:.1} ms, then {rest:.1} ms; call: add {add:.1} µs, greet {greet:.1} µs", loads[0])
 }
 
-#[wasm_bindgen]
-pub async fn run_tests(fixtures_url: String, shim_url: String) -> String {
-	crosscomponent::set_wasi_shim_url(&shim_url);
+/// Both forms in one runtime: a pre-transpiled provider linked to a consumer that is
+/// transpiled in the browser.
+#[cfg(feature = "transpiler")]
+async fn pretranspiled_alongside(f: &scenarios::Fixtures, pre: &scenarios::Fixtures) -> Result<(), String> {
+	use crosscomponent::{Config, Runtime};
+	let mut rt = Runtime::new(Config::default()).unwrap();
+	rt.host_func("test:fixtures/log", "log", |_| Ok(vec![])).unwrap();
+	rt.load("provider", &pre["provider"]).await.map_err(|e| e.to_string())?;
+	let c = rt.load("consumer", &f["consumer"]).await.map_err(|e| e.to_string())?;
+	let out = rt.call(c, "test:fixtures/app", "run", &[]).await.map_err(|e| e.to_string())?;
+	match out.as_slice() {
+		[Val::String(s)] if s.starts_with("42 ") => Ok(()),
+		other => Err(format!("run {other:?}")),
+	}
+}
+
+/// Without the transpiler, a component that isn't pre-transpiled is refused, saying why.
+#[cfg(not(feature = "transpiler"))]
+async fn components_need_the_transpiler(f: &scenarios::Fixtures) -> Result<(), String> {
+	use crosscomponent::{Config, Error, Runtime};
+	let mut rt = Runtime::new(Config::default()).unwrap();
+	match rt.load("hello", &f["hello"]).await {
+		Err(Error::Unsupported(m)) if m.contains("transpiler") => Ok(()),
+		other => Err(format!("load {:?}", other.map(|_| ()))),
+	}
+}
+
+async fn fetch_fixtures(url: &str) -> Result<scenarios::Fixtures, String> {
 	let mut fixtures = scenarios::Fixtures::new();
 	for &name in scenarios::FIXTURES {
-		match crossfetch::fetch(&format!("{fixtures_url}{name}.wasm")).await {
-			Ok(bytes) => {
-				fixtures.insert(name, bytes);
-			}
-			Err(e) => return format!("FAIL fetch {name}: {e}"),
-		}
+		let bytes = crossfetch::fetch(&format!("{url}{name}.wasm")).await.map_err(|e| format!("FAIL fetch {name}: {e}"))?;
+		fixtures.insert(name, bytes);
 	}
+	Ok(fixtures)
+}
+
+/// Fetches the fixtures from `fixtures_url` and their pre-transpiled forms from
+/// `pretranspiled_url` (directory URLs ending in `/`), points WASI at `shim_url`, runs
+/// every scenario, and returns one line per scenario: `ok name` or `FAIL name: message`.
+/// Without the transpiler (the lean build), the scenarios run on the pre-transpiled forms.
+#[wasm_bindgen]
+pub async fn run_tests(fixtures_url: String, pretranspiled_url: String, shim_url: String) -> String {
+	crosscomponent::set_wasi_shim_url(&shim_url);
+	let (fixtures, pre) = match (fetch_fixtures(&fixtures_url).await, fetch_fixtures(&pretranspiled_url).await) {
+		(Ok(f), Ok(p)) => (f, p),
+		(Err(e), _) | (_, Err(e)) => return e,
+	};
 	let mut report = String::new();
-	let mut results = scenarios::run_all(&fixtures).await;
-	results.push(("host_resources_collected", host_resources_collected(&fixtures).await));
-	results.push(("persistent_transpile_cache", persistent_transpile_cache(&fixtures).await));
+	#[cfg(feature = "transpiler")]
+	let results = {
+		let mut results = scenarios::run_all(&fixtures).await;
+		results.push(("host_resources_collected", host_resources_collected(&fixtures).await));
+		results.push(("persistent_transpile_cache", persistent_transpile_cache(&fixtures).await));
+		results.push(("pretranspiled_alongside", pretranspiled_alongside(&fixtures, &pre).await));
+		results
+	};
+	#[cfg(not(feature = "transpiler"))]
+	let results = {
+		let mut results = scenarios::run_all(&pre).await;
+		results.push(("host_resources_collected", host_resources_collected(&pre).await));
+		results.push(("components_need_the_transpiler", components_need_the_transpiler(&fixtures).await));
+		results
+	};
+	let form = if cfg!(feature = "transpiler") { "" } else { " (pre-transpiled)" };
 	for (name, result) in results {
 		match result {
-			Ok(()) => report += &format!("ok {name}\n"),
-			Err(e) => report += &format!("FAIL {name}: {e}\n"),
+			Ok(()) => report += &format!("ok {name}{form}\n"),
+			Err(e) => report += &format!("FAIL {name}{form}: {e}\n"),
 		}
 	}
 	report

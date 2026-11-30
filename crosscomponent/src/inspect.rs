@@ -1,10 +1,7 @@
 //! Reading what a component imports and exports, without loading it.
 
 use crate::{Error, InterfaceName};
-use wit_parser::{
-	WorldItem, WorldKey,
-	decoding::{DecodedWasm, decode},
-};
+use wit_parser::{WorldItem, WorldKey};
 
 /// What a component imports and exports: see [`inspect`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,12 +25,9 @@ impl ComponentInfo {
 }
 
 /// Reads what a component imports and exports, without compiling or running it. Gives
-/// the same answer on every target.
+/// the same answer on every target, and for a component made with `pretranspile`.
 pub fn inspect(bytes: &[u8]) -> Result<ComponentInfo, Error> {
-	let (resolve, world) = match decode(bytes).map_err(|e| Error::Invalid(format!("{e:#}")))? {
-		DecodedWasm::Component(resolve, world) => (resolve, world),
-		DecodedWasm::WitPackage(..) => return Err(Error::Invalid("a WIT package, not a component".into())),
-	};
+	let (resolve, world) = crate::pretranspiled::world_of(bytes)?;
 	let w = &resolve.worlds[world];
 	let mut info = ComponentInfo::default();
 	let split = |items: &mut dyn Iterator<Item = (&WorldKey, &WorldItem)>,

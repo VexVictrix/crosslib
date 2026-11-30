@@ -24,8 +24,9 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 // Flags: --runtime (import jco's runtime instead of bundling it), --bench (time loads and
 // calls instead of running the scenarios), --reload (run the page a second time in the same
-// browser profile, so the persistent transpile cache is warm).
-const query = ["runtime", "bench"].filter((f) => process.argv.includes(`--${f}`)).join("&");
+// browser profile, so the persistent transpile cache is warm), --lean (the build without the
+// transpiler, on pre-transpiled fixtures).
+const query = ["runtime", "bench", "lean"].filter((f) => process.argv.includes(`--${f}`)).join("&");
 const url = `http://127.0.0.1:${server.address().port}/web-test/index.html?${query}`;
 
 const browser = await chromium.launch({ args: ["--js-flags=--expose-gc"] });

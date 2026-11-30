@@ -1,5 +1,6 @@
 //! Browser backend: components are transpiled to JavaScript + core modules in-process with
-//! js-component-bindgen (the Rust core of jco), then instantiated by the browser. Values are
+//! js-component-bindgen (the Rust core of jco), or ahead of time with `pretranspile`, then
+//! instantiated by the browser. Values are
 //! converted between `Val` and jco's JavaScript conventions using the component's WIT,
 //! decoded with wit-parser. See DESIGN.md.
 
@@ -8,8 +9,8 @@ use crate::{
 	Val,
 	limits::{self, Limits},
 };
+use crate::pretranspiled::{self, Pretranspiled};
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
-use js_component_bindgen::{InstantiationMode, TranspileConfig, TranspileOpts, transpile_with_config};
 use js_sys::{Array, BigInt, Function, Map, Object, Reflect, Uint8Array};
 use std::{
 	cell::{Cell, RefCell},
@@ -20,7 +21,6 @@ use wasm_bindgen::{JsCast, prelude::*};
 use wit_parser::{
 	Function as WitFunc, FunctionKind, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId, TypeOwner, WorldId,
 	WorldItem, WorldKey,
-	decoding::{DecodedWasm, decode},
 };
 
 #[wasm_bindgen(module = "/src/web.js")]
@@ -67,7 +67,7 @@ extern "C" {
 	#[wasm_bindgen(js_name = hostRep)]
 	fn host_rep(o: &JsValue, key: u32, take: bool) -> JsValue;
 	#[wasm_bindgen(js_name = heldResource)]
-	fn held_resource(v: &JsValue) -> JsValue;
+	fn held_resource(v: &JsValue, escape: bool) -> JsValue;
 	#[wasm_bindgen(js_name = expressFor)]
 	fn express_for(obj: &JsValue, state: &Object, owned: bool) -> JsValue;
 	#[wasm_bindgen(js_name = disposeHeld)]
@@ -77,7 +77,7 @@ extern "C" {
 	#[wasm_bindgen(js_name = cachePut)]
 	async fn cache_put(key: &str, source: &str, imports: &Array, core: &Array);
 	#[wasm_bindgen(js_name = hostJs)]
-	fn host_js(f: &js_sys::Function, owned: &Array) -> JsValue;
+	fn host_js(f: &js_sys::Function, owned: &Array, escaping: &Array, state: &Object) -> JsValue;
 	fn unspread(f: &JsValue) -> JsValue;
 	#[wasm_bindgen(js_name = expressArgs)]
 	fn express_args(args: &Array, state: &Object) -> Array;
@@ -135,9 +135,12 @@ type HostTypes = Rc<RefCell<HashMap<u32, HostType>>>;
 struct Cx<'a> {
 	types: &'a Types,
 	hosts: &'a HashMap<u32, HostType>,
-	/// The component's state, when converting for `Runtime::call`: component-defined
-	/// resources can then move between it and the host.
+	/// The component's state: component-defined resources can then move between it and
+	/// the host.
 	component: Option<&'a Object>,
+	/// Set when converting for a host function the component calls: the borrowed handles
+	/// it is given, emptied when it returns.
+	lent: Option<&'a RefCell<Vec<HeldRef>>>,
 	/// Only checking JS values against their types (`call_js`): handles aren't taken.
 	check_only: bool,
 }
@@ -178,8 +181,6 @@ fn count(which: usize) {
 	});
 }
 
-/// Bump when the transpile options or `jsfix` change, so stale IndexedDB entries are ignored.
-const CACHE_FORMAT: u32 = 1;
 
 pub fn set_jco_runtime_url(url: Option<&str>) {
 	JCO_RUNTIME_URL.with(|u| *u.borrow_mut() = url.map(str::to_string));
@@ -198,18 +199,58 @@ struct Transpiled {
 	core: Vec<(String, Vec<u8>)>,
 }
 
+/// The transpiled component cached under `key`, if any.
+fn cached(key: &str) -> Option<Rc<Transpiled>> {
+	let t = TRANSPILED.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone()))?;
+	count(0);
+	Some(t)
+}
+
+/// Caches `t` under `key`.
+fn remember(key: String, t: &Rc<Transpiled>) {
+	TRANSPILED.with(|c| {
+		let mut c = c.borrow_mut();
+		if c.len() == TRANSPILED_CACHE {
+			c.pop_front();
+		}
+		c.push_back((key, t.clone()));
+	});
+}
+
+/// Imports the JavaScript of a pre-transpiled component, or reuses it for the same bytes.
+async fn from_pretranspiled(name: &str, bytes: &[u8], p: Pretranspiled) -> Result<Rc<Transpiled>, Error> {
+	// Keyed by what was loaded, not by anything the (untrusted) bytes claim.
+	let key = format!("pretranspiled:{}", crate::sha256_hex(bytes));
+	if let Some(t) = cached(&key) {
+		return Ok(t);
+	}
+	let module = import_source(&p.source).await.map_err(|e| Error::Invalid(format!("{name}: {}", describe(&e))))?;
+	let t = Rc::new(Transpiled { module, imports: p.imports, core: p.core });
+	remember(key, &t);
+	Ok(t)
+}
+
+/// Without the transpiler, browsers only load pre-transpiled components.
+#[cfg(not(feature = "transpiler"))]
+async fn transpiled(name: &str, _: &[u8]) -> Result<Rc<Transpiled>, Error> {
+	Err(Error::Unsupported(format!(
+		"{name}: loading a component in a browser needs crosscomponent's `transpiler` feature; load one made with `crosscomponent_transpile::pretranspile` instead"
+	)))
+}
+
 /// Transpiles `bytes` and imports the generated JS, or reuses an earlier result for the
 /// same bytes and runtime URL: from memory, or from IndexedDB in an earlier page visit.
+#[cfg(feature = "transpiler")]
 async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let runtime = JCO_RUNTIME_URL.with(|u| u.borrow().clone());
 	let key = format!(
-		"{CACHE_FORMAT}:{}:{}:{}",
+		"{}:{}:{}:{}",
+		crosscomponent_transpile::VERSION,
 		env!("CARGO_PKG_VERSION"),
 		crate::sha256_hex(bytes),
 		runtime.as_deref().unwrap_or("")
 	);
-	if let Some(t) = TRANSPILED.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
-		count(0);
+	if let Some(t) = cached(&key) {
 		return Ok(t);
 	}
 	let persistent = PERSISTENT.with(Cell::get);
@@ -217,7 +258,8 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	let (source, imports, core, from_disk) = match stored {
 		Some((source, imports, core)) => (source, imports, core, true),
 		None => {
-			let (source, imports, core) = transpile_now(name, bytes, runtime)?;
+			let (source, imports, core) = crosscomponent_transpile::transpile(bytes, runtime)
+				.map_err(|e| Error::Invalid(format!("{name}: {e}")))?;
 			(source, imports, core, false)
 		}
 	};
@@ -229,47 +271,15 @@ async fn transpiled(name: &str, bytes: &[u8]) -> Result<Rc<Transpiled>, Error> {
 	}
 	count(if from_disk { 1 } else { 2 });
 	let t = Rc::new(Transpiled { module, imports, core });
-	TRANSPILED.with(|c| {
-		let mut c = c.borrow_mut();
-		if c.len() == TRANSPILED_CACHE {
-			c.pop_front();
-		}
-		c.push_back((key, t.clone()));
-	});
+	remember(key, &t);
 	Ok(t)
 }
 
-type Parts = (String, Vec<String>, Vec<(String, Vec<u8>)>);
-
-/// Transpiles `bytes`: the generated JS (fixed up, see `jsfix`), its import keys, and the
-/// core modules.
-fn transpile_now(name: &str, bytes: &[u8], runtime: Option<String>) -> Result<Parts, Error> {
-	let opts = TranspileOpts {
-		name: "guest".into(),
-		instantiation_mode: Some(InstantiationMode::Async),
-		no_typescript: true,
-		nodejs_compat_disabled: true,
-		base64_cutoff: 0,
-		..Default::default()
-	};
-	// The fast path skips per-call task bookkeeping where nothing can observe it.
-	let mut cfg = TranspileConfig::builder().opts(opts).perf_sync_fast_path(true).build();
-	if runtime.is_some() {
-		cfg.cm_runtime_sync_imports = Some(true);
-	}
-	cfg.cm_runtime_es_module = runtime;
-	let out = transpile_with_config(bytes, cfg).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))?;
-	let js = out
-		.files
-		.iter()
-		.find(|(n, _)| n.ends_with(".js"))
-		.ok_or_else(|| Error::Invalid(format!("{name}: transpiling produced no JavaScript")))?;
-	let source = crate::jsfix::fix_loop_closures(&String::from_utf8_lossy(&js.1));
-	let core = out.files.into_iter().filter(|(n, _)| n.ends_with(".wasm")).collect();
-	Ok((source, out.imports, core))
-}
+#[cfg(feature = "transpiler")]
+use crosscomponent_transpile::Parts;
 
 /// A record from IndexedDB, or `None` if there is none or it doesn't have the right shape.
+#[cfg(feature = "transpiler")]
 fn from_record(record: &JsValue) -> Option<Parts> {
 	if record.is_null() || record.is_undefined() {
 		return None;
@@ -355,14 +365,21 @@ impl Runtime {
 		host: &HostDefs,
 		fixed_id: Option<ComponentId>,
 	) -> Result<ComponentId, Error> {
-		let types = match decode(bytes).map_err(|e| Error::Invalid(format!("{name}: {e:#}")))? {
-			DecodedWasm::Component(resolve, world) => {
-				let handles = host_handles(&resolve, host);
-				Rc::new(Types { resolve, world, handles })
-			}
-			DecodedWasm::WitPackage(..) => return Err(Error::Invalid(format!("{name}: a WIT package, not a component"))),
+		let pre = match pretranspiled::is(bytes) {
+			true => Some(Pretranspiled::decode(bytes).map_err(|e| crate::prefix(name, e))?),
+			false => None,
 		};
-		let transpiled = transpiled(name, bytes).await?;
+		let (resolve, world) = match &pre {
+			Some(p) => p.world(),
+			None => pretranspiled::world_of(bytes),
+		}
+		.map_err(|e| crate::prefix(name, e))?;
+		let handles = host_handles(&resolve, host);
+		let types = Rc::new(Types { resolve, world, handles });
+		let transpiled = match pre {
+			Some(p) => from_pretranspiled(name, bytes, p).await?,
+			None => transpiled(name, bytes).await?,
+		};
 
 		let fuel = config.fuel.map_or(JsValue::NULL, |f| BigInt::from(f.min(i64::MAX as u64)).into());
 		let timeout = config.timeout.map_or(JsValue::NULL, |t| JsValue::from_f64(t.as_secs_f64() * 1000.0));
@@ -397,10 +414,17 @@ impl Runtime {
 					// interface, as `{ default: f }` (jco's convention).
 					let def = host.interface(&InterfaceName::parse("")?).ok_or_else(unresolved)?;
 					let f = match def.js_func(key) {
-						Some(js) => host_js(&js, &owned_handles(&types, func)),
+						Some(js) => host_js(&js, &owned_handles(&types, func), &escaping_params(&types, func), &state),
 						None => {
 							let f = def.func(key).ok_or_else(unresolved)?;
-							let closure = host_closure(types.clone(), func.clone(), f, self.pending.clone(), self.hosts.clone());
+							let closure = host_closure(
+								types.clone(),
+								func.clone(),
+								f,
+								self.pending.clone(),
+								self.hosts.clone(),
+								state.clone(),
+							);
 							let js = variadic(closure.as_ref()).into();
 							closures.push(closure);
 							js
@@ -417,7 +441,7 @@ impl Runtime {
 					.find(|(n, _)| n.base == base)
 					.ok_or_else(|| Error::Unsupported(format!("{name}: import {key} is not an interface")))?;
 				if let Some(def) = host.interface(&wanted) {
-					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name };
+					let ctx = HostCtx { types: &types, def: &def, wanted: &wanted, component: name, state: &state };
 					ctx.object(iface, &self.hosts, &self.pending, &mut closures)?.into()
 				} else {
 					let (&pid, provider) = self
@@ -502,7 +526,7 @@ impl Runtime {
 		}
 		let resolve = &c.types.resolve;
 		let hosts = self.hosts.borrow();
-		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), check_only: false };
+		let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: false };
 		let js_args = Array::new();
 		for (p, v) in wit.params.iter().zip(args) {
 			js_args.push(&to_js(cx, &p.ty, v)?);
@@ -538,7 +562,7 @@ impl Runtime {
 		// jco would coerce mistyped arguments ("x" for a u32 becomes 0): check them first.
 		{
 			let hosts = self.hosts.borrow();
-			let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), check_only: true };
+			let cx = &Cx { types: &c.types, hosts: &hosts, component: Some(&c.state), lent: None, check_only: true };
 			for (p, a) in wit.params.iter().zip(args.iter()) {
 				from_js(cx, &p.ty, &a).map_err(|e| match e {
 					Error::Type(m) => Error::Type(format!("{interface}#{func}: argument {}: {m}", p.name)),
@@ -698,10 +722,19 @@ fn sink(out: Output, buf: &Rc<RefCell<Vec<u8>>>, sinks: &mut Vec<SinkClosure>) -
 	}
 }
 
-fn host_closure(types: Rc<Types>, func: WitFunc, f: HostFn, pending: Rc<RefCell<Option<Error>>>, hosts: HostTypes) -> JsClosure {
+/// Host function `f` as an import of the component whose state is `state`.
+fn host_closure(
+	types: Rc<Types>,
+	func: WitFunc,
+	f: HostFn,
+	pending: Rc<RefCell<Option<Error>>>,
+	hosts: HostTypes,
+	state: Object,
+) -> JsClosure {
 	Closure::new(move |args: Array| -> Result<JsValue, JsValue> {
 		let hosts = hosts.borrow();
-		let cx = &Cx { types: &types, hosts: &hosts, component: None, check_only: false };
+		let lent = RefCell::new(Vec::new());
+		let cx = &Cx { types: &types, hosts: &hosts, component: Some(&state), lent: Some(&lent), check_only: false };
 		let run = || -> Result<JsValue, Error> {
 			let vals = func
 				.params
@@ -717,7 +750,12 @@ fn host_closure(types: Rc<Types>, func: WitFunc, f: HostFn, pending: Rc<RefCell<
 				_ => Err(Error::Type(format!("host function {} returned {} values", func.name, out.len()))),
 			}
 		};
-		run().map_err(|e| {
+		let r = run();
+		// Borrowed handles only last for the call.
+		for held in lent.take() {
+			held.0.borrow_mut().take();
+		}
+		r.map_err(|e| {
 			let err = host_error(&e.to_string());
 			*pending.borrow_mut() = Some(e);
 			err
@@ -789,6 +827,8 @@ struct HostCtx<'a> {
 	def: &'a HostInterface<'a>,
 	wanted: &'a InterfaceName,
 	component: &'a str,
+	/// The importing component's state.
+	state: &'a Object,
 }
 
 impl HostCtx<'_> {
@@ -806,10 +846,10 @@ impl HostCtx<'_> {
 		closures: &mut Vec<JsClosure>,
 	) -> Result<JsValue, Error> {
 		if let Some(js) = self.def.js_func(&func.name) {
-			return Ok(host_js(&js, &owned_handles(self.types, func)));
+			return Ok(host_js(&js, &owned_handles(self.types, func), &escaping_params(self.types, func), self.state));
 		}
 		let f = self.def.func(&func.name).ok_or_else(|| self.missing(&func.name))?;
-		let closure = host_closure(self.types.clone(), func.clone(), f, pending.clone(), hosts.clone());
+		let closure = host_closure(self.types.clone(), func.clone(), f, pending.clone(), hosts.clone(), self.state.clone());
 		let js = variadic(closure.as_ref()).into();
 		closures.push(closure);
 		Ok(js)
@@ -882,6 +922,32 @@ fn owned_handles(types: &Types, func: &WitFunc) -> Array {
 		.collect()
 }
 
+/// The indices of the parameters of `func` that can hold owned handles to component-defined
+/// resources: a JS host function taking one owns the resource from then on.
+fn escaping_params(types: &Types, func: &WitFunc) -> Array {
+	fn owns(types: &Types, ty: &Type, depth: u32) -> bool {
+		let resolve = &types.resolve;
+		let any = |ts: Vec<&Type>| ts.into_iter().any(|t| owns(types, t, depth + 1));
+		let Some(k) = kind(resolve, ty) else { return false };
+		depth < 64
+			&& match k {
+				TypeDefKind::Handle(h @ Handle::Own(_)) => !types.handles.contains_key(&resource_root(resolve, h)),
+				TypeDefKind::Record(r) => any(r.fields.iter().map(|f| &f.ty).collect()),
+				TypeDefKind::Tuple(t) => any(t.types.iter().collect()),
+				TypeDefKind::Variant(v) => any(v.cases.iter().filter_map(|c| c.ty.as_ref()).collect()),
+				TypeDefKind::Option(t) | TypeDefKind::List(t) | TypeDefKind::FixedLengthList(t, _) => owns(types, t, depth + 1),
+				TypeDefKind::Result(r) => any(r.ok.iter().chain(r.err.iter()).collect()),
+				_ => false,
+			}
+	}
+	func.params
+		.iter()
+		.enumerate()
+		.filter(|(_, p)| owns(types, &p.ty, 0))
+		.map(|(i, _)| JsValue::from(i as u32))
+		.collect()
+}
+
 /// The resource type a handle refers to, following `use` aliases.
 fn resource_root(resolve: &Resolve, h: &Handle) -> TypeId {
 	let (Handle::Own(mut id) | Handle::Borrow(mut id)) = *h;
@@ -900,10 +966,10 @@ fn handle_to_js(cx: &Cx, h: &Handle, r: &Resource) -> Result<JsValue, Error> {
 	let owned = matches!(h, Handle::Own(_));
 	let Some((key, host)) = host_type(cx, h) else {
 		// A component-defined resource the host holds.
-		let state = cx.component.ok_or_else(|| Error::Unsupported("component-defined resources as host function values".into()))?;
+		let state = cx.component.ok_or_else(|| Error::Unsupported("component-defined resources here".into()))?;
 		let held = r.held.as_ref().ok_or_else(|| Error::Type(format!("expected a component's resource, got {r:?}")))?;
 		let obj = if owned { held.0.borrow_mut().take() } else { held.0.borrow().clone() };
-		let obj = obj.ok_or_else(|| Error::Type(format!("{r:?} was already given away")))?;
+		let obj = obj.ok_or_else(|| Error::Type(format!("{r:?} was given away, or was a borrow that ended")))?;
 		return Ok(express_for(&obj, state, owned));
 	};
 	if r.ty.0 != key {
@@ -920,15 +986,20 @@ fn handle_from_js(cx: &Cx, h: &Handle, js: &JsValue) -> Result<Val, Error> {
 	let owned = matches!(h, Handle::Own(_));
 	let Some((key, _)) = host_type(cx, h) else {
 		if cx.component.is_none() {
-			return Err(Error::Unsupported("component-defined resources as host function values".into()));
+			return Err(Error::Unsupported("component-defined resources here".into()));
 		}
-		if !owned {
+		if !owned && cx.lent.is_none() {
 			return Err(Error::Type("a component returned a borrowed handle".into()));
 		}
-		let held = held_resource(js);
-		let key = get(&held, "key").as_f64().ok_or_else(|| Error::Type(format!("not a component's resource: {js:?}")))?;
-		let obj = get(&held, "obj");
-		return Ok(Val::Resource(Resource::held(ResourceType(key as u32), Rc::new(Held(RefCell::new(Some(obj)))))));
+		// An owned handle leaves the component (so unloading it won't drop the resource).
+		let found = held_resource(js, owned);
+		let key = get(&found, "key").as_f64().ok_or_else(|| Error::Type(format!("not a component's resource: {js:?}")))?;
+		let held = Rc::new(Held(RefCell::new(Some(get(&found, "obj")))));
+		let r = Resource::held(ResourceType(key as u32), held.clone());
+		let Some(lent) = cx.lent.filter(|_| !owned) else { return Ok(Val::Resource(r)) };
+		// Lent to a host function for the duration of the call (see `host_closure`).
+		lent.borrow_mut().push(held);
+		return Ok(Val::Resource(r.borrow()));
 	};
 	let rep = host_rep(js, key, owned).as_f64().ok_or_else(|| Error::Type(format!("not a handle of resource type {key}")))?;
 	Ok(Val::Resource(Resource::host(ResourceType(key), rep as u32, owned)))

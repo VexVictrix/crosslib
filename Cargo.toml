@@ -15,6 +15,7 @@ members = [
 	"crossthreads",
 	"crosscomponent",
 	"crosscomponent/macro",
+	"crosscomponent/transpile",
 ]
 
 [features]

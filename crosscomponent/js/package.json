@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "Load WebAssembly components in the browser and link them to each other at runtime, sandboxed.",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VexVictrix/crosslib.git",
+    "directory": "crosscomponent/js"
+  },
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",
@@ -18,7 +23,9 @@
     "dist/crosscomponent_js.js",
     "dist/crosscomponent_js_bg.wasm",
     "dist/snippets/",
-    "README.md"
+    "README.md",
+    "LICENSE-MIT.txt",
+    "LICENSE-APACHE.txt"
   ],
   "sideEffects": false,
   "keywords": ["wasm", "webassembly", "component-model", "wasi", "plugins", "mods"]

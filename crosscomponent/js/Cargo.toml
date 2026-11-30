@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # No typed bindings in JS: skip the bindgen! macro.
-crosscomponent = { path = "..", default-features = false }
+crosscomponent = { path = "..", default-features = false, features = ["transpiler"] }
 # Serializes operations: JS can start a call while another is still running.
 async-lock = "3"
 js-sys = "0.3"

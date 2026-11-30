@@ -5,6 +5,9 @@ authors = ["VexVictrix <vexvictrix@gmail.com>"]
 description = "The bindgen! macro of crosscomponent: typed Rust bindings generated from WIT."
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/VexVictrix/crosslib"
+keywords = ["wasm", "component-model", "wit", "bindgen"]
+categories = ["wasm"]
 
 [lib]
 proc-macro = true
