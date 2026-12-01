@@ -57,14 +57,15 @@ scenario_tests!(
 	component_resources_in_host_functions,
 	host_function_caller,
 	async_host_functions,
-	nested_calls
+	nested_calls,
+	bytes
 );
 
 /// Keeps `run_all` (used by the browser tests) compiling and in sync.
 #[test]
 fn run_all_matches() {
 	let results = block_on(scenarios::run_all(fixtures()));
-	assert_eq!(results.len(), 22);
+	assert_eq!(results.len(), 23);
 	for (name, r) in results {
 		assert!(r.is_ok(), "{name}: {r:?}");
 	}

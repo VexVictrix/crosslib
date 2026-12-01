@@ -18,6 +18,10 @@ pub enum Val {
 	F64(f64),
 	Char(char),
 	String(String),
+	/// A `list<u8>`, kept as bytes rather than one `Val` per element. Lists of `u8` coming
+	/// from components and host calls are always `Bytes`. Passing a `list<u8>`, either form
+	/// is accepted, but `Bytes` is converted with one copy instead of element by element.
+	Bytes(Vec<u8>),
 	List(Vec<Val>),
 	Record(Vec<(String, Val)>),
 	Tuple(Vec<Val>),
@@ -157,6 +161,14 @@ impl Val {
 		}
 	}
 
+	/// The bytes of a `list<u8>`: a [`Val::Bytes`], or `None`.
+	pub fn as_bytes(&self) -> Option<&[u8]> {
+		match self {
+			Val::Bytes(b) => Some(b),
+			_ => None,
+		}
+	}
+
 	pub fn as_str(&self) -> Option<&str> {
 		match self {
 			Val::String(s) => Some(s),
@@ -168,6 +180,18 @@ impl Val {
 impl From<&str> for Val {
 	fn from(s: &str) -> Self {
 		Val::String(s.to_string())
+	}
+}
+
+impl From<Vec<u8>> for Val {
+	fn from(b: Vec<u8>) -> Self {
+		Val::Bytes(b)
+	}
+}
+
+impl From<&[u8]> for Val {
+	fn from(b: &[u8]) -> Self {
+		Val::Bytes(b.to_vec())
 	}
 }
 

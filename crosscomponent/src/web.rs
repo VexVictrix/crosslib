@@ -1311,6 +1311,7 @@ fn to_js(cx: &Cx, ty: &Type, v: &Val) -> Result<JsValue, Error> {
 					Ok(p) => Ok(tagged("ok", opt_to_js(cx, r.ok.as_ref(), p)?)),
 					Err(p) => Ok(tagged("err", opt_to_js(cx, r.err.as_ref(), p)?)),
 				},
+				(TypeDefKind::List(Type::U8), Val::Bytes(b)) => Ok(Uint8Array::from(b.as_slice()).into()),
 				(TypeDefKind::List(t), Val::List(xs)) => list_to_js(cx, t, xs),
 				(TypeDefKind::Handle(h), Val::Resource(r)) => handle_to_js(cx, h, r),
 				(TypeDefKind::Resource | TypeDefKind::Handle(_) | TypeDefKind::Future(_) | TypeDefKind::Stream(_), _) => {
@@ -1445,6 +1446,19 @@ fn from_js(cx: &Cx, ty: &Type, js: &JsValue) -> Result<Val, Error> {
 					"ok" => Val::Result(Ok(opt_from_js(cx, r.ok.as_ref(), &get(js, "val"))?)),
 					"err" => Val::Result(Err(opt_from_js(cx, r.err.as_ref(), &get(js, "val"))?)),
 					_ => return Err(mismatch(ty, js)),
+				},
+				// `list<u8>`: one copy out of a typed array (what jco gives), into `Val::Bytes`.
+				TypeDefKind::List(Type::U8) => match js.dyn_ref::<Uint8Array>() {
+					Some(_) if cx.check_only => Val::Bytes(Vec::new()),
+					Some(a) => Val::Bytes(a.to_vec()),
+					None => {
+						let len = get(js, "length").as_f64().ok_or_else(|| mismatch(ty, js))? as u32;
+						Val::Bytes(
+							(0..len)
+								.map(|i| int::<u8>(&Type::U8, &Reflect::get_u32(js, i).unwrap_or_default()))
+								.collect::<Result<_, _>>()?,
+						)
+					}
 				},
 				TypeDefKind::List(t) => {
 					let len = get(js, "length").as_f64().ok_or_else(|| mismatch(ty, js))? as u32;

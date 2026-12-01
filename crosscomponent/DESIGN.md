@@ -44,6 +44,7 @@ set_wasi_shim_url(url)                                    // browser: where WASI
 set_jco_runtime_url(Some(url))                            // browser: share jco's runtime (opt-in)
 bindgen!({ path: "wit", world: "w" })                     // typed bindings (below)
 Val                                                       // dynamic component-model values
+Val::Bytes(Vec<u8>)                                       // list<u8>, without a Val per byte
 Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports, blocking_sleeps }  // default: nothing granted
 ```
 
@@ -151,6 +152,29 @@ Config { args, env, stdout, stderr, fuel, max_memory, timeout, allow_imports, bl
    - futures and streams.
 
    WASI's own resources work, because they never leave the component's sandbox.
+
+## Bytes (`Val::Bytes`)
+
+`list<u8>` is the bulk-data type (buffers, images, encoded command streams), so it has its
+own variant instead of a `Val::List` of `Val::U8`s, which costs a 32-byte `Val` and a branch
+per byte, twice per crossing.
+
+- **Results and host-function arguments:** a `list<u8>` is always `Val::Bytes`, even when
+  empty. Natively that needs the WIT type, so lifting walks the value alongside its
+  wasmtime `Type` (the export's results, or the import's `ComponentFunc` params).
+- **Arguments and host-function results:** `Val::Bytes` and a `Val::List` of `Val::U8`s are
+  both accepted for a `list<u8>`.
+- **Typed bindings:** `Vec<u8>` converts to and from `Val::Bytes` directly
+  (`IntoVal::list_into_val` / `FromVal::list_from_val`, overridden for `u8`).
+- **Native cost:** wasmtime's dynamic `Val` has no bytes form, so crossing still builds a
+  `wasmtime::component::Val::U8` per byte inside wasmtime. This removes our own per-byte
+  `Val` layer (half the work), not the copy into the guest. A zero-copy path natively needs
+  typed functions or direct access to guest memory.
+- **Browser cost:** jco passes `list<u8>` as a `Uint8Array`, so a crossing is one memcpy
+  each way (`Uint8Array::from` / `to_vec`). A plain JS array is still accepted,
+  converted element by element.
+- **Between components:** values pass as wasmtime `Val`s natively and untouched in the
+  browser, so this doesn't change component-to-component calls.
 
 ## Sandbox
 
@@ -332,7 +356,7 @@ its canonical-ABI implementation and semantics instead of writing our own.
   | enums | strings |
   | `option<T>` | `T` or `undefined`; `{tag}` if `T` is itself an option |
   | nested `result` | `{tag: "ok"\|"err", val}` |
-  | `list<number>` | typed arrays |
+  | `list<number>` | typed arrays (`list<u8>` is `Val::Bytes` on the Rust side) |
   | function names | lowerCamelCase |
 
   An exported function that returns a `result` returns the ok payload, or throws a

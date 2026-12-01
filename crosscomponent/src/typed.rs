@@ -76,6 +76,15 @@ impl FromVal for Handle {
 pub trait IntoVal {
 	fn into_val(self, cx: &Cx) -> Result<Val, Error>;
 
+	/// A `Vec` of these as a list: one `Val` per element, except `u8` ([`Val::Bytes`]).
+	#[doc(hidden)]
+	fn list_into_val(xs: Vec<Self>, cx: &Cx) -> Result<Val, Error>
+	where
+		Self: Sized,
+	{
+		Ok(Val::List(xs.into_iter().map(|x| x.into_val(cx)).collect::<Result<_, _>>()?))
+	}
+
 	/// As the payload of a variant, `option` or `result`: `None` for `()`.
 	#[doc(hidden)]
 	fn into_payload(self, cx: &Cx) -> Result<Option<Box<Val>>, Error>
@@ -89,6 +98,15 @@ pub trait IntoVal {
 /// A Rust value that can be received from a component.
 pub trait FromVal: Sized {
 	fn from_val(v: Val) -> Result<Self, Error>;
+
+	/// A list of these: from [`Val::List`], and for `u8` also [`Val::Bytes`].
+	#[doc(hidden)]
+	fn list_from_val(v: Val) -> Result<Vec<Self>, Error> {
+		match v {
+			Val::List(xs) => xs.into_iter().map(Self::from_val).collect(),
+			other => Err(mismatch("list", &other)),
+		}
+	}
 
 	/// From the payload of a variant, `option` or `result`: `()` accepts `None`.
 	#[doc(hidden)]
@@ -122,8 +140,35 @@ macro_rules! prim {
 		}
 	)*};
 }
-prim!(bool => Bool, i8 => S8, u8 => U8, i16 => S16, u16 => U16, i32 => S32, u32 => U32,
+prim!(bool => Bool, i8 => S8, i16 => S16, u16 => U16, i32 => S32, u32 => U32,
 	i64 => S64, u64 => U64, f32 => F32, f64 => F64, char => Char, String => String);
+
+impl IntoVal for u8 {
+	fn into_val(self, _: &Cx) -> Result<Val, Error> {
+		Ok(Val::U8(self))
+	}
+
+	fn list_into_val(xs: Vec<u8>, _: &Cx) -> Result<Val, Error> {
+		Ok(Val::Bytes(xs))
+	}
+}
+
+impl FromVal for u8 {
+	fn from_val(v: Val) -> Result<Self, Error> {
+		match v {
+			Val::U8(x) => Ok(x),
+			other => Err(mismatch("u8", &other)),
+		}
+	}
+
+	fn list_from_val(v: Val) -> Result<Vec<u8>, Error> {
+		match v {
+			Val::Bytes(b) => Ok(b),
+			Val::List(xs) => xs.into_iter().map(u8::from_val).collect(),
+			other => Err(mismatch("list<u8>", &other)),
+		}
+	}
+}
 
 impl IntoVal for &str {
 	fn into_val(self, _: &Cx) -> Result<Val, Error> {
@@ -159,16 +204,13 @@ impl FromVal for () {
 
 impl<T: IntoVal> IntoVal for Vec<T> {
 	fn into_val(self, cx: &Cx) -> Result<Val, Error> {
-		Ok(Val::List(self.into_iter().map(|x| x.into_val(cx)).collect::<Result<_, _>>()?))
+		T::list_into_val(self, cx)
 	}
 }
 
 impl<T: FromVal> FromVal for Vec<T> {
 	fn from_val(v: Val) -> Result<Self, Error> {
-		match v {
-			Val::List(xs) => xs.into_iter().map(T::from_val).collect(),
-			other => Err(mismatch("list", &other)),
-		}
+		T::list_from_val(v)
 	}
 }
 

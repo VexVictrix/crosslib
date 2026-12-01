@@ -151,3 +151,23 @@ world toplevel {
   import scale: func(x: u32) -> u32;
   export run: func(x: u32) -> string;
 }
+
+/// Provided by the host: takes and returns bytes.
+interface blob-host {
+  transform: func(data: list<u8>) -> list<u8>;
+}
+
+/// Exported by `bytes`: `list<u8>` in every position (`Val::Bytes`).
+interface blob {
+  reverse: func(data: list<u8>) -> list<u8>;
+  sum: func(data: list<u8>) -> u32;
+  /// Passes `data` through the host's `transform`.
+  via-host: func(data: list<u8>) -> list<u8>;
+  /// The longest of `xs`, if any.
+  longest: func(xs: list<list<u8>>) -> option<list<u8>>;
+}
+
+world bytes {
+  import blob-host;
+  export blob;
+}

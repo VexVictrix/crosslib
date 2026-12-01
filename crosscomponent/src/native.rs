@@ -17,7 +17,7 @@ use wasmtime::{
 	AsContextMut, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap,
 	component::{
 		Component, Func, Instance, Linker, Resource as WResource, ResourceAny, ResourceDynamic, ResourceType, Val as WVal,
-		types::ComponentItem,
+		types::{ComponentItem, Type as WType},
 	},
 };
 use std::time::{Duration, Instant};
@@ -462,7 +462,7 @@ impl Runtime {
 					let keys = self.keys.clone();
 					linker
 						.root()
-						.func_new(import, move |mut store, _ty, args, results| call_host(&f, &mut store, id, &keys, args, results))
+						.func_new(import, move |mut store, ty, args, results| call_host(&f, &mut store, id, &keys, &ty, args, results))
 						.map_err(|e| Error::Invalid(e.to_string()))?;
 					continue;
 				}
@@ -495,7 +495,7 @@ impl Runtime {
 					}
 					let f = iface.func(fname).ok_or_else(missing)?;
 					let keys = self.keys.clone();
-					li.func_new(fname, move |mut store, _ty, args, results| call_host(&f, &mut store, id, &keys, args, results))
+					li.func_new(fname, move |mut store, ty, args, results| call_host(&f, &mut store, id, &keys, &ty, args, results))
 						.map_err(|e| Error::Invalid(e.to_string()))?;
 				}
 				continue;
@@ -626,7 +626,7 @@ impl Runtime {
 			slot.store.data_mut().proxies.remove(&rep);
 		}
 		called?;
-		results.into_iter().map(|v| conv.lift(v, &mut slot.store)).collect()
+		results.into_iter().zip(ty.results()).map(|(v, t)| conv.lift(v, &t, &mut slot.store)).collect()
 	}
 
 	/// Unloads `id`, first dropping (in their owners) the resources it still holds.
@@ -771,13 +771,18 @@ fn call_host(
 	store: &mut wasmtime::StoreContextMut<'_, Host>,
 	id: ComponentId,
 	keys: &Keys,
+	ty: &wasmtime::component::types::ComponentFunc,
 	args: &[WVal],
 	results: &mut [WVal],
 ) -> wasmtime::Result<()> {
 	let mut conv = Conv::new(keys, id, None);
 	let mut run = || -> Result<(), Error> {
 		let conv = &mut conv;
-		let args = args.iter().map(|v| conv.lift(v.clone(), &mut *store)).collect::<Result<Vec<_>, _>>()?;
+		let args = args
+			.iter()
+			.zip(ty.params())
+			.map(|(v, (_, t))| conv.lift(v.clone(), &t, &mut *store))
+			.collect::<Result<Vec<_>, _>>()?;
 		let out = match f {
 			HostFunc::Sync(f) => f(id, &args).map_err(Error::Host)?,
 			HostFunc::Async(f) => {
@@ -886,6 +891,7 @@ impl<'a> Conv<'a> {
 			Val::F64(x) => WVal::Float64(*x),
 			Val::Char(x) => WVal::Char(*x),
 			Val::String(x) => WVal::String(x.clone()),
+			Val::Bytes(b) => WVal::List(b.iter().map(|&x| WVal::U8(x)).collect()),
 			Val::List(xs) => WVal::List(list(xs, store)?),
 			Val::Tuple(xs) => WVal::Tuple(list(xs, store)?),
 			Val::Record(fs) => WVal::Record(
@@ -934,47 +940,78 @@ impl<'a> Conv<'a> {
 		d.try_into_resource_any(store).map_err(|e| Error::Type(e.to_string()))
 	}
 
-	fn lift(&mut self, v: WVal, store: &mut impl AsContextMut<Data = Host>) -> Result<Val, Error> {
-		let mut list = |xs: Vec<WVal>, store: &mut _| xs.into_iter().map(|x| self.lift(x, store)).collect::<Result<Vec<_>, _>>();
-		Ok(match v {
-			WVal::Bool(x) => Val::Bool(x),
-			WVal::S8(x) => Val::S8(x),
-			WVal::U8(x) => Val::U8(x),
-			WVal::S16(x) => Val::S16(x),
-			WVal::U16(x) => Val::U16(x),
-			WVal::S32(x) => Val::S32(x),
-			WVal::U32(x) => Val::U32(x),
-			WVal::S64(x) => Val::S64(x),
-			WVal::U64(x) => Val::U64(x),
-			WVal::Float32(x) => Val::F32(x),
-			WVal::Float64(x) => Val::F64(x),
-			WVal::Char(x) => Val::Char(x),
-			WVal::String(x) => Val::String(x),
-			WVal::List(xs) | WVal::FixedLengthList(xs) => Val::List(list(xs, store)?),
-			WVal::Tuple(xs) => Val::Tuple(list(xs, store)?),
-			WVal::Map(kv) => Val::List(
-				kv.into_iter()
-					.map(|(k, v)| Ok(Val::Tuple(vec![self.lift(k, store)?, self.lift(v, store)?])))
-					.collect::<Result<_, Error>>()?,
+	/// Lifts `v`, of type `ty`. The type tells `list<u8>` apart, which becomes `Val::Bytes`
+	/// (even when empty).
+	fn lift(&mut self, v: WVal, ty: &WType, store: &mut impl AsContextMut<Data = Host>) -> Result<Val, Error> {
+		let mismatch = || Error::Trap(format!("value doesn't match its type {ty:?}"));
+		Ok(match (v, ty) {
+			(WVal::Bool(x), _) => Val::Bool(x),
+			(WVal::S8(x), _) => Val::S8(x),
+			(WVal::U8(x), _) => Val::U8(x),
+			(WVal::S16(x), _) => Val::S16(x),
+			(WVal::U16(x), _) => Val::U16(x),
+			(WVal::S32(x), _) => Val::S32(x),
+			(WVal::U32(x), _) => Val::U32(x),
+			(WVal::S64(x), _) => Val::S64(x),
+			(WVal::U64(x), _) => Val::U64(x),
+			(WVal::Float32(x), _) => Val::F32(x),
+			(WVal::Float64(x), _) => Val::F64(x),
+			(WVal::Char(x), _) => Val::Char(x),
+			(WVal::String(x), _) => Val::String(x),
+			(WVal::List(xs), WType::List(l)) => {
+				let elem = l.ty();
+				if matches!(elem, WType::U8) {
+					Val::Bytes(xs.into_iter().map(|x| match x { WVal::U8(b) => Ok(b), _ => Err(mismatch()) }).collect::<Result<_, _>>()?)
+				} else {
+					Val::List(xs.into_iter().map(|x| self.lift(x, &elem, store)).collect::<Result<_, _>>()?)
+				}
+			}
+			(WVal::FixedLengthList(xs), WType::FixedLengthList(l)) => {
+				let elem = l.ty();
+				Val::List(xs.into_iter().map(|x| self.lift(x, &elem, store)).collect::<Result<_, _>>()?)
+			}
+			(WVal::Tuple(xs), WType::Tuple(t)) => {
+				Val::Tuple(xs.into_iter().zip(t.types()).map(|(x, t)| self.lift(x, &t, store)).collect::<Result<_, _>>()?)
+			}
+			(WVal::Map(kv), WType::Map(m)) => {
+				let (kt, vt) = (m.key(), m.value());
+				Val::List(
+					kv.into_iter()
+						.map(|(k, v)| Ok(Val::Tuple(vec![self.lift(k, &kt, store)?, self.lift(v, &vt, store)?])))
+						.collect::<Result<_, Error>>()?,
+				)
+			}
+			(WVal::Record(fs), WType::Record(r)) => Val::Record(
+				fs.into_iter().zip(r.fields()).map(|((n, v), f)| Ok((n, self.lift(v, &f.ty, store)?))).collect::<Result<_, Error>>()?,
 			),
-			WVal::Record(fs) => Val::Record(
-				fs.into_iter().map(|(n, v)| Ok((n, self.lift(v, store)?))).collect::<Result<_, Error>>()?,
-			),
-			WVal::Variant(n, p) => Val::Variant(n, self.opt_lift(p, store)?),
-			WVal::Enum(n) => Val::Enum(n),
-			WVal::Option(o) => Val::Option(self.opt_lift(o, store)?),
-			WVal::Result(Ok(o)) => Val::Result(Ok(self.opt_lift(o, store)?)),
-			WVal::Result(Err(o)) => Val::Result(Err(self.opt_lift(o, store)?)),
-			WVal::Flags(fs) => Val::Flags(fs),
-			WVal::Resource(r) => Val::Resource(self.resource_lift(r, store)?),
-			WVal::Future(_) | WVal::Stream(_) | WVal::ErrorContext(_) => {
+			(WVal::Variant(n, p), WType::Variant(t)) => {
+				let case = t.cases().find(|c| c.name == n).ok_or_else(mismatch)?.ty;
+				Val::Variant(n, self.opt_lift(p, case.as_ref(), store)?)
+			}
+			(WVal::Enum(n), _) => Val::Enum(n),
+			(WVal::Option(o), WType::Option(t)) => Val::Option(self.opt_lift(o, Some(&t.ty()), store)?),
+			(WVal::Result(Ok(o)), WType::Result(t)) => Val::Result(Ok(self.opt_lift(o, t.ok().as_ref(), store)?)),
+			(WVal::Result(Err(o)), WType::Result(t)) => Val::Result(Err(self.opt_lift(o, t.err().as_ref(), store)?)),
+			(WVal::Flags(fs), _) => Val::Flags(fs),
+			(WVal::Resource(r), _) => Val::Resource(self.resource_lift(r, store)?),
+			(WVal::Future(_) | WVal::Stream(_) | WVal::ErrorContext(_), _) => {
 				return Err(Error::Unsupported("futures and streams as values".into()));
 			}
+			_ => return Err(mismatch()),
 		})
 	}
 
-	fn opt_lift(&mut self, o: Option<Box<WVal>>, store: &mut impl AsContextMut<Data = Host>) -> Result<Option<Box<Val>>, Error> {
-		o.map(|v| self.lift(*v, store).map(Box::new)).transpose()
+	fn opt_lift(
+		&mut self,
+		o: Option<Box<WVal>>,
+		ty: Option<&WType>,
+		store: &mut impl AsContextMut<Data = Host>,
+	) -> Result<Option<Box<Val>>, Error> {
+		match (o, ty) {
+			(None, _) => Ok(None),
+			(Some(v), Some(t)) => Ok(Some(Box::new(self.lift(*v, t, store)?))),
+			(Some(_), None) => Err(Error::Trap("a payload where the type has none".into())),
+		}
 	}
 
 	fn resource_lift(&mut self, r: ResourceAny, store: &mut impl AsContextMut<Data = Host>) -> Result<Resource, Error> {

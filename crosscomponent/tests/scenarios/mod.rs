@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Fixture name -> component bytes (see fixtures/).
 pub type Fixtures = HashMap<&'static str, Vec<u8>>;
-pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user", "toplevel", "sleeper", "registry_user"];
+pub const FIXTURES: &[&str] = &["hello", "provider", "consumer", "spin", "hog", "counter_provider", "counter_user", "counter_relay", "relay_user", "host_mod", "host_mod_user", "toplevel", "sleeper", "registry_user", "bytes"];
 
 macro_rules! ensure {
 	($cond:expr, $($msg:tt)+) => {
@@ -45,6 +45,7 @@ fixture_bindings!(host_mod_world, "host-mod");
 fixture_bindings!(counter_world, "counter-provider");
 fixture_bindings!(toplevel_world, "toplevel");
 fixture_bindings!(registry_world, "registry-user");
+fixture_bindings!(bytes_world, "bytes");
 
 fn capture() -> Config {
 	Config { stdout: Output::Capture, stderr: Output::Capture, ..Config::default() }
@@ -927,6 +928,47 @@ fn now_ms() -> f64 {
 	}
 }
 
+/// `list<u8>` as `Val::Bytes`: in and out of components and host functions, empty, nested,
+/// and through typed bindings.
+pub async fn bytes(f: &Fixtures) -> Result {
+	let mut rt = runtime(false);
+	rt.host_func("test:fixtures/blob-host@0.1.0", "transform", |args| match args {
+		[Val::Bytes(b)] => Ok(vec![Val::Bytes(b.iter().map(|x| x.wrapping_add(1)).collect())]),
+		other => Err(format!("transform got {other:?}")),
+	})
+	.unwrap();
+	let id = ok!(rt.load("bytes", &f["bytes"]).await);
+	let blob = "test:fixtures/blob";
+
+	let big: Vec<u8> = (0..=255u8).cycle().take(1 << 16).collect();
+	let r = ok!(rt.call(id, blob, "reverse", &[Val::Bytes(big.clone())]).await);
+	let mut want = big.clone();
+	want.reverse();
+	ensure!(r.len() == 1 && r[0].as_bytes() == Some(&want[..]), "reverse");
+	let r = ok!(rt.call(id, blob, "reverse", &[Val::Bytes(vec![])]).await);
+	ensure!(r == [Val::Bytes(vec![])], "reverse empty {r:?}");
+	// A `Val::List` of `u8`s is still accepted.
+	let r = ok!(rt.call(id, blob, "sum", &[Val::List(vec![Val::U8(200), Val::U8(100)])]).await);
+	ensure!(r == [Val::U32(300)], "sum {r:?}");
+	let r = ok!(rt.call(id, blob, "via-host", &[Val::Bytes(vec![1, 2, 255])]).await);
+	ensure!(r == [Val::Bytes(vec![2, 3, 0])], "via-host {r:?}");
+	let xs = Val::List(vec![Val::Bytes(vec![1]), Val::Bytes(vec![1, 2, 3]), Val::Bytes(vec![])]);
+	let r = ok!(rt.call(id, blob, "longest", &[xs]).await);
+	ensure!(r == [Val::Option(Some(Box::new(Val::Bytes(vec![1, 2, 3]))))], "longest {r:?}");
+
+	let e = bytes_world::test::fixtures::blob::Exports::from(id);
+	let r = ok!(e.reverse(&mut rt, vec![1, 2, 3]).await);
+	ensure!(r == vec![3, 2, 1], "typed reverse {r:?}");
+	let r = ok!(e.longest(&mut rt, vec![vec![], vec![9, 9]]).await);
+	ensure!(r == Some(vec![9, 9]), "typed longest {r:?}");
+
+	// Last: natively, wasmtime rejects the element while lowering, which leaves the instance
+	// unusable (as for any mistyped list element).
+	let r = rt.call(id, blob, "sum", &[Val::List(vec![Val::U32(1)])]).await;
+	ensure!(matches!(r, Err(Error::Type(_))), "sum of u32s {r:?}");
+	Ok(())
+}
+
 async fn live_count(rt: &mut Runtime, p: crosscomponent::ComponentId) -> std::result::Result<u32, String> {
 	match rt.call(p, "test:fixtures/counters", "live", &[]).await.as_deref() {
 		Ok([Val::U32(n)]) => Ok(*n),
@@ -959,5 +1001,6 @@ pub async fn run_all(f: &Fixtures) -> Vec<(&'static str, Result)> {
 		("host_function_caller", host_function_caller(f).await),
 		("async_host_functions", async_host_functions(f).await),
 		("nested_calls", nested_calls(f).await),
+		("bytes", bytes(f).await),
 	]
 }
