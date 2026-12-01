@@ -166,10 +166,24 @@ per byte, twice per crossing.
   both accepted for a `list<u8>`.
 - **Typed bindings:** `Vec<u8>` converts to and from `Val::Bytes` directly
   (`IntoVal::list_into_val` / `FromVal::list_from_val`, overridden for `u8`).
-- **Native cost:** wasmtime's dynamic `Val` has no bytes form, so crossing still builds a
-  `wasmtime::component::Val::U8` per byte inside wasmtime. This removes our own per-byte
-  `Val` layer (half the work), not the copy into the guest. A zero-copy path natively needs
-  typed functions or direct access to guest memory.
+- **Native, byte-shaped functions** (`native_fast.rs`): wasmtime's dynamic `Val` has no
+  bytes form and builds one `Val::U8` per byte, about 30 ns per byte. So a function whose
+  parameters are at most three `list<u8>` / `u32`, with no result or one `list<u8>` /
+  `u32`, goes through wasmtime's typed API instead: `TypedFunc<(&[u8], u32), (Vec<u8>,)>`
+  for `Runtime::call`, `LinkerInstance::func_wrap` for host functions. A `list<u8>` is
+  then one copy into or out of the guest's memory.
+  - **Shapes:** the 45 combinations are monomorphized by the `dispatch!` macro. `Shape::of`
+    reads the function type, so which path a function takes is fixed by its WIT.
+  - **Type errors:** arguments are checked against the shape before the guest is
+    entered. A mistyped argument is `Error::Type`, and the component stays usable (on the
+    dynamic path, a mistyped list element is caught inside wasmtime and poisons it).
+  - **Measured** (release, provider-style fixture): echoing 1 MiB through the guest
+    (`reverse`, in and out) went from 106 ms to 0.55 ms; guest → host → guest
+    (`via-host`, four copies) from 244 ms to 0.79 ms; a 16-byte call from 3.6 µs to
+    about 1 µs.
+  - **Everything else** (records, nested lists, resources, other primitives) is dynamic,
+    with `Val::Bytes` still saving the crate's own per-byte layer. To get the fast path,
+    shape hot functions like `submit(cmds: list<u8>)` and encode structure in the bytes.
 - **Browser cost:** jco passes `list<u8>` as a `Uint8Array`, so a crossing is one memcpy
   each way (`Uint8Array::from` / `to_vec`). A plain JS array is still accepted,
   converted element by element.

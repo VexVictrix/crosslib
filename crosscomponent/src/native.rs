@@ -7,6 +7,9 @@
 //! store's proxy table, whose entries hold the owner component's `ResourceAny`. Values are
 //! translated on every cross-component call (see `Mover`).
 
+#[path = "native_fast.rs"]
+mod fast;
+
 use std::cell::RefCell;
 use crate::{ComponentId, HostFunc, Config, DropFn, Error, HostDefs, InterfaceName, Output, Resource, Val};
 use std::{
@@ -454,11 +457,15 @@ impl Runtime {
 			let inst = match item.ty {
 				ComponentItem::ComponentInstance(inst) => inst,
 				// A function imported at the top level of the world: from the host's `""` interface.
-				ComponentItem::ComponentFunc(_) => {
+				ComponentItem::ComponentFunc(fty) => {
 					let f = host
 						.interface(&InterfaceName::parse("")?)
 						.and_then(|i| i.func(import))
 						.ok_or_else(unresolved)?;
+					if let Some(shape) = fast::Shape::of(&fty) {
+						fast::define_host(&mut linker.root(), import, &shape, f, id)?;
+						continue;
+					}
 					let keys = self.keys.clone();
 					linker
 						.root()
@@ -476,8 +483,8 @@ impl Runtime {
 				for (fname, export) in inst.exports(&self.engine) {
 					let missing =
 						|| Error::UnresolvedImport { component: name.to_string(), import: format!("{import}#{fname}") };
-					match export.ty {
-						ComponentItem::ComponentFunc(_) => {}
+					let fty = match export.ty {
+						ComponentItem::ComponentFunc(fty) => fty,
 						ComponentItem::Resource(rt) => {
 							// The host's own type, or one `use`d from another import (a
 							// component's resource, linked earlier).
@@ -492,8 +499,12 @@ impl Runtime {
 						}
 						ComponentItem::Type(_) => continue,
 						_ => return Err(Error::Unsupported(format!("{name}: import {import}#{fname}"))),
-					}
+					};
 					let f = iface.func(fname).ok_or_else(missing)?;
+					if let Some(shape) = fast::Shape::of(&fty) {
+						fast::define_host(&mut li, fname, &shape, f, id)?;
+						continue;
+					}
 					let keys = self.keys.clone();
 					li.func_new(fname, move |mut store, ty, args, results| call_host(&f, &mut store, id, &keys, &ty, args, results))
 						.map_err(|e| Error::Invalid(e.to_string()))?;
@@ -617,6 +628,9 @@ impl Runtime {
 		let ty = f.ty(&slot.store);
 		if ty.params().len() != args.len() {
 			return Err(Error::Type(format!("{interface}#{func} takes {} arguments, got {}", ty.params().len(), args.len())));
+		}
+		if let Some(shape) = fast::Shape::of(&ty) {
+			return fast::call(slot, f, &shape, args);
 		}
 		let mut conv = Conv::new(&keys, id, Some((&shared, &name)));
 		let args = args.iter().map(|v| conv.lower(v, &mut slot.store)).collect::<Result<Vec<_>, _>>();
@@ -783,13 +797,7 @@ fn call_host(
 			.zip(ty.params())
 			.map(|(v, (_, t))| conv.lift(v.clone(), &t, &mut *store))
 			.collect::<Result<Vec<_>, _>>()?;
-		let out = match f {
-			HostFunc::Sync(f) => f(id, &args).map_err(Error::Host)?,
-			HostFunc::Async(f) => {
-				let deadline = store.data().deadline;
-				block_on_until(f(id, args), deadline).ok_or(Error::Timeout)?.map_err(Error::Host)?
-			}
-		};
+		let out = invoke_host(f, &mut *store, id, args)?;
 		if out.len() != results.len() {
 			return Err(Error::Type(format!("host function returned {} values, expected {}", out.len(), results.len())));
 		}
@@ -804,6 +812,18 @@ fn call_host(
 		held.0.lock().unwrap_or_else(|p| p.into_inner()).take();
 	}
 	r.map_err(wasmtime::Error::new)
+}
+
+/// Runs host function `f` for component `id`: an async one to completion, or until the
+/// call's deadline.
+fn invoke_host(f: &HostFunc, store: &mut wasmtime::StoreContextMut<'_, Host>, id: ComponentId, args: Vec<Val>) -> Result<Vec<Val>, Error> {
+	match f {
+		HostFunc::Sync(f) => f(id, &args).map_err(Error::Host),
+		HostFunc::Async(f) => {
+			let deadline = store.data().deadline;
+			block_on_until(f(id, args), deadline).ok_or(Error::Timeout)?.map_err(Error::Host)
+		}
+	}
 }
 
 /// Runs `fut` to completion on this thread, or gives up (`None`) at `deadline`.

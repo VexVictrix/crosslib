@@ -962,10 +962,28 @@ pub async fn bytes(f: &Fixtures) -> Result {
 	let r = ok!(e.longest(&mut rt, vec![vec![], vec![9, 9]]).await);
 	ensure!(r == Some(vec![9, 9]), "typed longest {r:?}");
 
-	// Last: natively, wasmtime rejects the element while lowering, which leaves the instance
-	// unusable (as for any mistyped list element).
+	// Mistyped arguments are rejected before entering the component, which keeps working.
 	let r = rt.call(id, blob, "sum", &[Val::List(vec![Val::U32(1)])]).await;
 	ensure!(matches!(r, Err(Error::Type(_))), "sum of u32s {r:?}");
+	let r = rt.call(id, blob, "sum", &[Val::U32(1)]).await;
+	ensure!(matches!(r, Err(Error::Type(_))), "sum of a u32 {r:?}");
+	let r = ok!(rt.call(id, blob, "sum", &[Val::Bytes(vec![7])]).await);
+	ensure!(r == [Val::U32(7)], "sum after a type error {r:?}");
+
+	// A host function may return a `Val::List` of `u8`s; a wrong result is a host-side
+	// type error.
+	let mut rt = runtime(false);
+	rt.host_func("test:fixtures/blob-host@0.1.0", "transform", |args| match args {
+		[Val::Bytes(b)] if b.is_empty() => Ok(vec![Val::U32(0)]),
+		[Val::Bytes(b)] => Ok(vec![Val::List(b.iter().map(|&x| Val::U8(x)).collect())]),
+		other => Err(format!("transform got {other:?}")),
+	})
+	.unwrap();
+	let id = ok!(rt.load("bytes", &f["bytes"]).await);
+	let r = ok!(rt.call(id, blob, "via-host", &[Val::Bytes(vec![4, 5])]).await);
+	ensure!(r == [Val::Bytes(vec![4, 5])], "via-host list {r:?}");
+	let r = rt.call(id, blob, "via-host", &[Val::Bytes(vec![])]).await;
+	ensure!(matches!(r, Err(Error::Type(_))), "via-host wrong result {r:?}");
 	Ok(())
 }
 
