@@ -538,6 +538,41 @@ its canonical-ABI implementation and semantics instead of writing our own.
   - the cost model is "instructions in the run", not wasmtime's exact per-operator count;
   - the rewrite only happens when a limit is set, so unlimited components run unmodified.
 
+## Calls between components in browsers (prototype findings)
+
+Measured with `js/bench` (Chromium, release fixtures). "Linked" is how crosscomponent links
+components today; "composed" is the two composed ahead of time into one component, so jco
+emits wasmtime's fused adapters (FACT) as core wasm between them.
+
+| Call (consumer -> provider) | Linked | Composed, as jco emits it | + multi-memory | + no sync-call bracketing | + short-string check |
+|---|---|---|---|---|---|
+| `noop(u32)` | 60 ns | 1.39 µs | 1.6 µs | 39 ns | 31 ns |
+| `list<u8>` 4 KiB | 6.2 µs | 85 µs | 4.5 µs | 1.9 µs | 1.75 µs |
+| `list<u8>` 64 KiB | 54 µs | 1.31 ms | 30 µs | 24 µs | 27 µs |
+| `string` 4 KiB | 11.7 µs | 2.9 µs | 2.9 µs | 0.81 µs | 0.96 µs |
+| `list<vertex>` 4 KiB | 91 µs | 21 µs | 2.4 µs | 0.42 µs | 0.46 µs |
+| `list<vertex>` 64 KiB | 1.35 ms | 281 µs | 5.8 µs | 5.3 µs | 4.5 µs |
+| `list<string>`, 1024 | 941 µs | 502 µs | 458 µs | 451 µs | 257 µs |
+
+- **Linked calls** cost about 60 ns for scalars, but values are converted to JS and back
+  (records become objects; strings go through `TextDecoder`/`TextEncoder`).
+- **FACT adapters** copy values wasm to wasm. Three things in jco's output get in the way:
+  - **Memory:** without jco's `multi_memory` option, the adapter reads the caller's memory
+    through a JS call per load (`augments`). With it, it uses both memories directly.
+    Browsers without multi-memory can't compile such adapters.
+  - **Bracketing:** each adapter calls `enter-sync-call` / `exit-sync-call` (jco JS
+    trampolines, about 1.5 µs a call). wasmtime omits them for "thread transparent"
+    adapters, but a callee that imports anything from the host (every Rust component
+    imports WASI) isn't. crosscomponent has no component-model threads or async between
+    components, so the pair has nothing to save; the column turns them into no-ops.
+  - **Strings:** each string copy calls a JS transcoder that validates UTF-8 by decoding
+    with `TextDecoder`. The last column checks strings of 64 bytes or fewer in a loop
+    instead. Doing it in wasm (our `instantiateCore` could supply wasm transcoders) would
+    remove the JS call per string.
+- **Composition** makes the pair one component, so they lose separate unload, reload and
+  limits (a link group). Linking separately loaded components through FACT would need the
+  adapter generated per link, outside jco.
+
 ## JavaScript SDK (`js/`)
 
 - **Layers:** `src/lib.rs` (wasm-bindgen exports `RawRuntime`, `RawResourceType`,

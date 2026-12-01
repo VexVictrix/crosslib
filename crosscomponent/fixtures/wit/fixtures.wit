@@ -171,3 +171,29 @@ world bytes {
   import blob-host;
   export blob;
 }
+
+/// Exported by `bench-provider`: one function per value shape, for timing calls between
+/// components.
+interface bench {
+  record vertex { x: f32, y: f32, z: f32, color: u32 }
+  noop: func(x: u32) -> u32;
+  bytes: func(b: list<u8>) -> u32;
+  text: func(s: string) -> u32;
+  vertices: func(vs: list<vertex>) -> u32;
+  names: func(ns: list<string>) -> u32;
+}
+
+/// Exported by `bench-consumer`: calls `bench`'s `kind` function `n` times with a value of
+/// about `size` bytes, and returns a checksum.
+interface bench-run {
+  run: func(kind: string, n: u32, size: u32) -> u32;
+}
+
+world bench-provider {
+  export bench;
+}
+
+world bench-consumer {
+  import bench;
+  export bench-run;
+}

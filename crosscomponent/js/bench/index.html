@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>crosscomponent call benchmark</title>
+<pre id="out">running…</pre>
+<script type="module">
+	import { runBench } from "./bench.js";
+	const out = document.getElementById("out");
+	try {
+		window.benchReport = out.textContent = await runBench();
+	} catch (e) {
+		window.benchReport = out.textContent = `FAIL ${e?.stack ?? e}`;
+	}
+</script>
